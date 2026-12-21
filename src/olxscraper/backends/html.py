@@ -55,7 +55,13 @@ class HtmlBackend:
             try:
                 res = await self._transport.fetch(url, None, headers)
             except TransportFailure as exc:
-                raise BlockedError(f"transport error: {exc}") from exc
+                # Mirror rest.py: only a real refusal code becomes BlockedError (with the
+                # status, so RetryTransport / the search fallback read it); a timeout or
+                # network fault (status 0 / any other) is an OlxError — NOT a false claim
+                # that "OLX blocked us". Before T-A4 every chain fault looked like a block.
+                if exc.status in (401, 403, 429):
+                    raise BlockedError(f"transport error: {exc}", status=exc.status) from exc
+                raise OlxError(f"transport error: {exc}") from exc
             status, text = res.status_code, res.text
         if status in (401, 403, 429):
             raise BlockedError(f"HTTP {status} from {url}", status=status)

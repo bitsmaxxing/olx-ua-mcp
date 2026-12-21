@@ -2,8 +2,8 @@ import httpx
 import pytest
 from conftest import FIXTURES, load
 
-from olxscraper.backends.base import OlxError
-from olxscraper.backends.transport import HttpResult
+from olxscraper.backends.base import BlockedError, OlxError
+from olxscraper.backends.transport import ChainedTransport, HttpResult, TransportFailure
 from olxscraper.config import Config
 from olxscraper.models import SearchFilters
 from olxscraper.service import OlxService
@@ -245,3 +245,62 @@ async def test_partial_aclose_keeps_public_calls_in_the_taxonomy(monkeypatch):
     with pytest.raises(OlxError) as ei:
         svc.list_watches()
     assert not isinstance(ei.value, sqlite3.ProgrammingError)
+
+
+# --------------------------------------------------------------------------- #
+# p.1 (T-A4): the changed HTML-fault type must NOT disconnect the search fallback
+# --------------------------------------------------------------------------- #
+
+async def test_search_fallback_runs_and_stays_honest_when_html_times_out():
+    """The fallback is triggered by REST's failure and must still RUN after T-A4 changed
+    what an HTML chain fault raises. Here REST is refused (BlockedError 403 -> fallback
+    trigger), the HTML chain then times out (status 0). After the fix that is an OlxError,
+    not a false BlockedError, so the surfaced error says 'transport error' and the fallback
+    provably executed (one html fetch) — the trigger path is intact, only the type is honest."""
+    class _RestBlocked:
+        name = "rest-fake"
+
+        async def fetch(self, url, params=None, headers=None, *, expect_json=False):
+            raise TransportFailure("curl: HTTP 403", status=403)  # rest.py -> BlockedError(403)
+
+    class _HtmlTimeout:
+        name = "html-fake"
+
+        def __init__(self):
+            self.calls = 0
+
+        async def fetch(self, url, params=None, headers=None, *, expect_json=False):
+            self.calls += 1
+            raise TransportFailure("chain: deadline 22s exceeded", status=0)  # -> OlxError
+
+    svc = OlxService(Config(), db_path=":memory:")
+    svc.rest._transport = _RestBlocked()
+    html_route = _HtmlTimeout()
+    svc.html._transport = html_route
+    try:
+        with pytest.raises(OlxError) as ei:
+            await svc.search(SearchFilters(query="x"), 5)
+    finally:
+        await svc.aclose()
+    assert html_route.calls == 1  # fallback WAS invoked (trigger unchanged by the type swap)
+    assert not isinstance(ei.value, BlockedError)  # honest: a timeout is not a block
+    assert "transport error" in str(ei.value)
+
+
+# --------------------------------------------------------------------------- #
+# p.6 (T-A4, ex-A5): pin that the SERVICE wires the production route chains
+# --------------------------------------------------------------------------- #
+
+async def test_service_wires_the_production_route_chains():
+    """No test asserted that the real OlxService builds the right chains. With a default
+    Config and NO injected http_client: rest = the full curl,httpx,jina chain; html = the
+    same chain minus jina (the proxy returns markdown the bs4 scrapers cannot read). Pure
+    construction — no network."""
+    svc = OlxService(Config(), db_path=":memory:")
+    try:
+        assert isinstance(svc.rest._transport, ChainedTransport)
+        assert svc.rest._transport.route_names == ["curl", "httpx", "jina"]
+        assert isinstance(svc.html._transport, ChainedTransport)
+        assert svc.html._transport.route_names == ["curl", "httpx"]  # jina dropped
+    finally:
+        await svc.aclose()

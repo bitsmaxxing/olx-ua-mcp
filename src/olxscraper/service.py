@@ -40,10 +40,14 @@ def _fallback_failed_message(exc: Exception, rest_phase_s: float) -> str:
     real cause: ``BlockedError`` -> refusal; ``RestBudgetExhausted`` -> timeout, never '403'
     and never 'blocked'/'back off minutes'."""
     if isinstance(exc, BlockedError):
-        status = exc.status if exc.status is not None else "an unreported"
+        # Every BlockedError that reaches here comes from _rest_phase, and rest.py / html.py
+        # only ever build a BlockedError alongside a concrete status (TransportFailure status
+        # in 401/403/429, or the HTTP-status raise). "status is None" is therefore
+        # unreachable — the old `else "an unreported"` was dead code in a user-facing string,
+        # so it is gone rather than left untested (T-A4).
         return (
-            f"OLX refused the API (HTTP {status}, likely a temporary rate-limit) and the HTML "
-            "fallback found no cards. Back off and retry later (minutes, not seconds)."
+            f"OLX refused the API (HTTP {exc.status}, likely a temporary rate-limit) and the "
+            "HTML fallback found no cards. Back off and retry later (minutes, not seconds)."
         )
     return (
         f"OLX did not answer the API within the {rest_phase_s:g}s REST time budget and the HTML "

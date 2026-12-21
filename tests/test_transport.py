@@ -124,6 +124,17 @@ def test_curl_argv_caps_redirects():
     assert args[args.index("--max-redirs") + 1] == "1"
 
 
+def test_curl_argv_terminates_options_before_the_url():
+    """T-A5 hygiene: `--` must separate curl's flags from the target so a URL that starts
+    with '-' can never be parsed as an option (argv-injection defense-in-depth). The URL
+    stays last; `--proto-redir` is deliberately NOT added (curl >= 7.65 confines redirects
+    to http(s) itself)."""
+    args = _curl_args("https://x/y", {}, Config(), "/tmp/b")
+    assert "--" in args
+    assert args[-2] == "--" and args[-1] == "https://x/y"
+    assert "--proto-redir" not in args
+
+
 # --------------------------------------------------------------------------- #
 # jina route
 # --------------------------------------------------------------------------- #
@@ -209,6 +220,21 @@ async def test_chain_reports_3xx_status_in_aggregate_failure():
     assert "httpx: HTTP 301" in str(ei.value)
 
 
+async def test_chain_failure_text_survives_a_nameless_route():
+    """T-A4 §5: _walk must use getattr(link, "name", "?") like route_names does, so a route
+    object without a .name still degrades cleanly. Without the getattr, the aggregate-failure
+    text (`link.name`) raises AttributeError, escaping ChainedTransport as a crash instead of
+    a TransportFailure the caller can map."""
+    class _Nameless:
+        async def fetch(self, url, params=None, headers=None, *, expect_json=False):
+            raise TransportFailure("boom", status=0)
+
+    chain = ChainedTransport([_Nameless()])
+    with pytest.raises(TransportFailure) as ei:
+        await chain.fetch("https://www.olx.ua/api/v1/offers", None, {})
+    assert "?: boom" in str(ei.value)  # the "?" placeholder, not an AttributeError on .name
+
+
 # --------------------------------------------------------------------------- #
 # wiring: config -> service -> rest/html
 # --------------------------------------------------------------------------- #
@@ -220,9 +246,40 @@ def test_build_transport_defaults_to_curl_then_httpx_then_jina(monkeypatch):
 
 
 def test_build_transport_honours_env_override(monkeypatch):
+    # A single configured route is no longer special-cased into a bare link (that bare link
+    # silently skipped before_route and chain_deadline_s — T-A4). build_transport now ALWAYS
+    # returns a ChainedTransport; the behaviour we actually promise is the route set.
     monkeypatch.setenv("OLX_TRANSPORT_CHAIN", "httpx")
     t = build_transport(Config())
-    assert not isinstance(t, ChainedTransport) and t.name == "httpx"
+    assert isinstance(t, ChainedTransport) and t.route_names == ["httpx"]
+
+
+async def test_single_route_chain_still_invokes_before_route():
+    """The whole point of unifying single-route builds into ChainedTransport: the politeness
+    hook must fire for a lone route too, not only between the hops of a multi-route chain.
+    (test_chain_uses_the_rate_limiter_between_hops pins the multi-route case: hop 1 is the
+    caller's; a single route has no later hop, so without this it was never throttled.)"""
+    hops: list[int] = []
+
+    async def before_route() -> None:
+        hops.append(1)
+
+    chain = ChainedTransport([FakeRoute("httpx", HttpResult(200, "{}"))],
+                             before_route=before_route)
+    res = await chain.fetch("https://www.olx.ua/api/v1/offers", None, {})
+    assert res.status_code == 200
+    assert hops == [1]  # the lone hop was rate-limited
+
+
+def test_build_transport_rejects_unknown_route_with_olxerror(monkeypatch):
+    """A typo in the chain must surface as OlxError (cli.py -> exit 3), never ValueError
+    (which cli.main does not catch -> raw traceback)."""
+    from olxscraper.backends.base import OlxError
+    monkeypatch.delenv("OLX_TRANSPORT_CHAIN", raising=False)
+    with pytest.raises(OlxError) as ei:
+        build_transport(Config(transport_chain=("curl", "jinaa")))
+    assert "unknown transport" in str(ei.value)
+    assert "curl" in str(ei.value) and "httpx" in str(ei.value) and "jina" in str(ei.value)
 
 
 def test_build_transport_shares_one_httpx_pool(monkeypatch):

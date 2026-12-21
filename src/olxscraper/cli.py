@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 
 from .backends.base import OlxError
@@ -22,6 +23,11 @@ def _print_ads(ads, as_json: bool) -> None:
 
 
 async def _run(args) -> int:
+    if getattr(args, "transport", None):
+        # A per-invocation override of OLX_TRANSPORT_CHAIN. It must land in the environment
+        # before OlxService() builds a Config: Config.transport_chain reads the env via its
+        # default_factory, and both build_transport calls (rest + html) consume it there.
+        os.environ["OLX_TRANSPORT_CHAIN"] = args.transport
     svc = OlxService(db_path=args.db)
     try:
         return await _dispatch(svc, args)
@@ -72,6 +78,9 @@ def main(argv: list[str] | None = None) -> int:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--db", default=None, help="sqlite path (default ~/.local/share/olx-mcp/olx.sqlite3)")
     common.add_argument("--json", action="store_true")
+    common.add_argument("--transport", default=None, metavar="curl,httpx,jina",
+                        help="override OLX_TRANSPORT_CHAIN for this command "
+                             "(valid: curl, httpx, jina)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("categories", parents=[common])

@@ -8,8 +8,6 @@ import asyncio
 import random
 from collections.abc import Callable, Hashable
 
-RETRY_STATUS_HINT = "429/5xx"
-
 
 class RateLimiter:
     def __init__(self, interval_s: float, *, sleep=asyncio.sleep,
