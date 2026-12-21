@@ -39,6 +39,7 @@ from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlencode
 
 from ..config import Config
+from .base import OlxError
 
 FAILURE_STATUSES = (401, 403, 429)
 JINA_MARKER = "Markdown Content:"
@@ -123,7 +124,12 @@ def _curl_args(url: str, headers: dict, cfg, body_path: str) -> list[str]:
         if key.lower() == "user-agent":
             continue  # curl's own UA unless curl_user_agent says otherwise
         args += ["-H", f"{key}: {value}"]
-    args.append(url)
+    # `--` is curl's option terminator: everything after it is a URL, never a flag. A
+    # target URL that begins with "-" (e.g. a crafted `?x=-o/etc/passwd` host that resolves
+    # to "-foo") would otherwise be parsed as an option — defense-in-depth against argv
+    # injection through the URL. Deliberately NO `--proto-redir`: curl >= 7.65 already
+    # confines redirects to http(s) by default, so pinning it is dead weight on our floor.
+    args += ["--", url]
     return args
 
 
@@ -406,17 +412,26 @@ class ChainedTransport:
     async def _walk(self, url: str, params: dict | None, headers: dict | None,
                     seen: list[str], status: list[int | None], *,
                     expect_json: bool) -> HttpResult:
+        # A lone route has no "next hop", so a chain built for one route would never call
+        # before_route at all — silently escaping the politeness budget when the operator
+        # pins OLX_TRANSPORT_CHAIN to a single name. Treat the single hop as a hop to pay
+        # for too; for the multi-route case hop 1 stays the caller's (RestClient.acquire)
+        # exactly as test_chain_uses_the_rate_limiter_between_hops pins.
+        lone_route = len(self.links) == 1
         for index, link in enumerate(self.links):
-            if index:
+            if index or lone_route:
                 await self._next_hop()
+            # route_names already tolerates a nameless link with getattr(..., "?"); the
+            # aggregate-failure text must not be the one place a missing .name crashes.
+            name = getattr(link, "name", "?")
             try:
                 res = await link.fetch(url, params, headers, expect_json=expect_json)
             except TransportFailure as exc:
-                seen.append(f"{link.name}: {exc}")
+                seen.append(f"{name}: {exc}")
                 status[0] = exc.status
                 continue
             if _is_route_failure(res.status_code):
-                seen.append(f"{link.name}: HTTP {res.status_code}")
+                seen.append(f"{name}: HTTP {res.status_code}")
                 status[0] = res.status_code
                 continue
             return res
@@ -440,14 +455,22 @@ class ChainedTransport:
 
 
 def build_transport(cfg, names: tuple[str, ...] | list[str] | None = None,
-                    http_client=None, before_route=None, http_route=None) -> Transport:
-    """Instantiate the configured routes. ``names`` overrides ``cfg.transport_chain``
-    (the HTML backend drops ``jina``: the proxy returns markdown, which the
-    BeautifulSoup scrapers cannot read). ``before_route`` rate-limits every extra hop,
-    ``http_route`` shares one httpx connection pool between two chains."""
+                    before_route=None, http_route=None) -> Transport:
+    """Instantiate the configured routes into a :class:`ChainedTransport`.
+
+    ``names`` overrides ``cfg.transport_chain`` (the HTML backend drops ``jina``: the
+    proxy returns markdown, which the BeautifulSoup scrapers cannot read).
+    ``before_route`` rate-limits every hop the chain walks, ``http_route`` shares one
+    httpx connection pool between two chains.
+
+    The result is ALWAYS a ``ChainedTransport``, even for a single configured route.
+    Returning a bare link (the pre-T-A4 special case) was itself the footgun: a lone
+    route silently carried neither ``before_route`` nor ``chain_deadline_s``, so
+    ``OLX_TRANSPORT_CHAIN=httpx`` bypassed the politeness budget and the per-call cap.
+    An unrecognised route name raises :class:`OlxError` (not ``ValueError``) so ``cli``
+    turns a typo in ``OLX_TRANSPORT_CHAIN`` / ``--transport`` into exit 3, not a traceback.
+    """
     order = list(names if names is not None else cfg.transport_chain)
-    if http_client is not None:
-        return HttpxTransport(cfg, client=http_client)
     links: list[Transport] = []
     for name in order:
         key = name.strip().lower()
@@ -460,7 +483,9 @@ def build_transport(cfg, names: tuple[str, ...] | list[str] | None = None,
         elif key == "httpx":
             links.append(http_route if http_route is not None else HttpxTransport(cfg))
         else:
-            raise ValueError(f"unknown transport {name!r} (use curl|jina|httpx)")
+            raise OlxError(
+                f"unknown transport {name!r} — valid routes are curl, httpx, jina "
+                "(set OLX_TRANSPORT_CHAIN=curl,httpx,jina or pass --transport)")
     if not links:
         links.append(http_route if http_route is not None else HttpxTransport(cfg))
-    return links[0] if len(links) == 1 else ChainedTransport(links, before_route=before_route, cfg=cfg)
+    return ChainedTransport(links, before_route=before_route, cfg=cfg)
