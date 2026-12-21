@@ -291,11 +291,13 @@ async def test_search_fallback_runs_and_stays_honest_when_html_times_out():
 # p.6 (T-A4, ex-A5): pin that the SERVICE wires the production route chains
 # --------------------------------------------------------------------------- #
 
-async def test_service_wires_the_production_route_chains():
+async def test_service_wires_the_production_route_chains(monkeypatch):
     """No test asserted that the real OlxService builds the right chains. With a default
     Config and NO injected http_client: rest = the full curl,httpx,jina chain; html = the
     same chain minus jina (the proxy returns markdown the bs4 scrapers cannot read). Pure
-    construction — no network."""
+    construction — no network. delenv pins the default chain even on a machine that has
+    OLX_TRANSPORT_CHAIN exported (the sibling Config test already guards against this)."""
+    monkeypatch.delenv("OLX_TRANSPORT_CHAIN", raising=False)
     svc = OlxService(Config(), db_path=":memory:")
     try:
         assert isinstance(svc.rest._transport, ChainedTransport)
