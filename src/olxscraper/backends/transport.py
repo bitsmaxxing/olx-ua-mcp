@@ -119,25 +119,51 @@ def _curl_args(url: str, headers: dict, cfg, body_path: str) -> list[str]:
 
 
 async def _run_curl(url: str, headers: dict, cfg) -> HttpResult:
-    with tempfile.TemporaryDirectory(prefix="olx-curl-") as td:
-        body_path = os.path.join(td, "body")
+    """Run curl once and turn *any* route-level fault into ``TransportFailure(status=0)``.
+
+    ``status=0`` is what ``rest.py`` maps to ``OlxError`` (not ``BlockedError``) and what
+    makes ``ChainedTransport`` move to the next route. Only ``FileNotFoundError`` keeps
+    its own message (``curl not found: ...``). Every other failure to *run* the route —
+    ``PermissionError`` (curl_path exists but is not +x), other ``OSError`` from fork/exec
+    (e.g. EAGAIN when the process table is full on a long-lived MCP server that spawns one
+    subprocess per request), a failing ``TemporaryDirectory`` (read-only / vanished
+    ``$TMPDIR``) and an ``OSError`` while reading the body — is the same class of hole as
+    the httpx ``TooManyRedirects`` one: the chain must degrade, not crash the caller with a
+    raw traceback that ``cli.py`` / ``mcp_server`` never catch. ``asyncio.CancelledError``
+    is a ``BaseException`` and is deliberately not caught here; ``status == 0`` semantics
+    are unchanged."""
+    try:
+        tmp = tempfile.TemporaryDirectory(prefix="olx-curl-")
+    except OSError as exc:  # $TMPDIR read-only or vanished: cannot even stage the body
+        raise TransportFailure(f"curl: cannot create temp dir: {exc}", status=0) from exc
+    try:
+        body_path = os.path.join(tmp.name, "body")
         args = _curl_args(url, headers, cfg, body_path)
         try:
             proc = await asyncio.create_subprocess_exec(
                 *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         except FileNotFoundError as exc:
             raise TransportFailure(f"curl not found: {cfg.curl_path}") from exc
+        except OSError as exc:  # PermissionError (no +x), fork/exec EAGAIN, ...
+            raise TransportFailure(f"curl failed to start: {exc}", status=0) from exc
         out, err = await proc.communicate()
         code_text = (out or b"").decode("utf-8", "replace").strip()
         try:
             status = int(code_text or "0")
         except ValueError:
             status = 0
-        text = await asyncio.to_thread(_read_text, body_path) if os.path.exists(body_path) else ""
+        text = ""
+        if os.path.exists(body_path):
+            try:
+                text = await asyncio.to_thread(_read_text, body_path)
+            except OSError as exc:  # body vanished / unreadable between write and read
+                raise TransportFailure(f"curl: cannot read body: {exc}", status=0) from exc
         if status == 0:
             detail = (err or b"").decode("utf-8", "replace").strip()[:200]
             raise TransportFailure(f"curl failed: {detail or 'no response'}", status=0)
         return HttpResult(status, text, via="curl")
+    finally:
+        tmp.cleanup()
 
 
 class CurlTransport:
@@ -255,7 +281,15 @@ class HttpxTransport:
         client = await self._client_or_new()
         try:
             resp = await client.get(url, params=params, headers=headers or self.cfg.headers)
-        except httpx.TransportError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            # With follow_redirects on, a redirect loop (captive portal / bad Location)
+            # makes httpx raise TooManyRedirects (MRO RequestError -> HTTPError, not
+            # TransportError); catching only TransportError would let it escape the
+            # chain — losing the jina fallback and surfacing a raw httpx traceback in
+            # cli.py / mcp_server. httpx.HTTPError is the common base of every request
+            # and transport error; InvalidURL is a plain Exception, so it is named too.
+            # status=0 like any network failure, so rest.py maps it to OlxError (not
+            # BlockedError) and ChainedTransport moves on to the next route.
             raise TransportFailure(f"httpx: {exc}", status=0) from exc
         res = HttpResult(resp.status_code, resp.text, via="httpx")
         if expect_json and res.status_code == 200:
