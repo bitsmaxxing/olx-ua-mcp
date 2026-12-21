@@ -340,7 +340,9 @@ src/olxscraper/
   title and price label but its `id` is `0`, because live OLX listing links use short codes
   (`…-ID11tKAm.html`) that are not numerically decodable — after a fallback, follow the `url`
   instead of passing an id to `ad`. The ad *page* does recover the real numeric id from its footer
-  (re-checked on a live ad 2026-12-21: `id=937999758`).
+  (re-checked on a live ad 2026-12-21: `id=937999758`). Known defect (P1, `docs/PLAN.md`): a fallback
+  **detail** yields no price — `parse_ad` looks for `data-testid="ad-price"`, which no detail capture
+  has; the amount is a plain `<h3>` inside `ad-price-container`.
 - Fallback cards are never written to SQLite and `check_watch` has no HTML fallback at all, so a
   degraded listing cannot poison watch dedup — a blocked `check_watch` fails outright instead.
 - The category catalog is **not** a fallback at all: `/api/v1/categories` is dead (answers
