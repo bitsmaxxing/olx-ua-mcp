@@ -213,9 +213,11 @@ looks *consistent* — the TLS stack and the `User-Agent` have to belong to the 
 From a datacenter host the very same `GET /api/v1/offers` answers **200** to system `curl`
 (HTTP/2) and **403** `Request blocked` to `httpx`, `urllib` or `requests`, even with
 `http2=True`; `curl --http1.1` gets 403 too, and `curl` wearing a browser `User-Agent` gets
-403 on `/api/v1/offers/<id>` (200 with curl's own UA). A silent fallback to the HTML parser
-in that situation returns degraded ads — `id=0`, no numeric price, date glued to the city,
-watch dedup broken — so the REST call itself has to go through a transport that works.
+403 on `/api/v1/offers/<id>` (200 with curl's own UA). Falling back to the HTML parser in that
+situation still yields a usable card — title, `url`, price label — but a degraded one: its `id` is
+**0** (live OLX listing links carry short codes such as `-ID11tKAm.html`, which are not numerically
+decodable), `price.value` stays `None` (display label only), and the `city` field holds OLX's
+combined *location-date* text. So the REST call itself has to go through a transport that works.
 Routes are tried in order:
 
 | Route | What it does |
@@ -327,10 +329,17 @@ src/olxscraper/
 ## Status / limitations
 
 - Watch dedup is per local SQLite; views/ratings/seller-reviews are JS-only and unsupported.
-- The HTML fallback covers search and ad details. The category catalog is **not** a fallback at
-  all: `/api/v1/categories` is dead (answers "access denied") and `RestClient.categories()` raises
-  `NotImplementedError`, so categories are parsed out of the home page's top menu
-  (`home-categories-menu-row`), promo links skipped — 16 of them in the archived capture the
-  parser is tested against.
+- The HTML fallback covers search and ad details — details only when you pass a URL: a bare
+  numeric id has no HTML path, so it raises instead. A fallback **card** carries the right `url`,
+  title and price label but its `id` is `0`, because live OLX listing links use short codes
+  (`…-ID11tKAm.html`) that are not numerically decodable — after a fallback, follow the `url`
+  instead of passing an id to `ad`. The ad *page* does recover the real numeric id from its footer
+  (re-checked on a live ad 2026-12-21: `id=937999758`).
+- Fallback cards are never written to SQLite and `check_watch` has no HTML fallback at all, so a
+  degraded listing cannot poison watch dedup — a blocked `check_watch` fails outright instead.
+- The category catalog is **not** a fallback at all: `/api/v1/categories` is dead (answers
+  "access denied") and `RestClient.categories()` raises `NotImplementedError`, so categories are
+  parsed out of the home page's top menu (`home-categories-menu-row`), promo links skipped — 16 of
+  them in the archived capture the parser is tested against.
 - Sub-category browse exists in **neither** backend: pick a top-level `category_id` and filter it
   with `search`. The set is OLX's home menu, so it moves when OLX moves it.

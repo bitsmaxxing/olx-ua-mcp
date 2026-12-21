@@ -68,3 +68,17 @@ Open list after the release:
       while Jina's own `X-Timeout` default is 10 s and we never send `X-Timeout` — so the reserve
       over Jina's own page-load wait is only ~2 s. Verify on the first real `jina` hit; if it
       bites, either send `X-Timeout` explicitly or raise the hop (chain invariant permitting).
+- [ ] fallback ids: live listing links carry short codes (`…-ID11tKAm.html`, `…-IDWNe8P.html`), and
+      `_decode_slug_id` maps them to `0` — checked 2026-12-21 on a real listing page: 5 cards,
+      `id: [0,0,0,0,0]` with correct `url`/title. `id=0` is a broken contract for agent use, so
+      either recover the numeric id from the data the ad page embeds, or mark such a card
+      "url-only" in the model so nobody mistakes 0 for an id. The ad page itself does yield the id
+      (`olx ad "<short-code url>"` → `id=937999758`, live 2026-12-21; `_extract_ad_id` already reads
+      it from the footer, and the archived detail fixture pins it in a test).
+- [ ] fallback detail price: `price.label` came back `None` on a live ad 2026-12-21 (`parse_ad`
+      looks for `h4[data-testid=ad-price]`, then `p[data-testid=ad-price]`). Unresolved whether
+      that ad simply has no price or the selector has a hole — cards (`parse_cards`) do get a label.
+- [ ] `check_watch` has no HTML fallback (REST + retries only), so blocked REST makes it fail while
+      `search` degrades. Now stated in README; decide whether the asymmetry stays or `watch_check`
+      gets a degraded path — noting HTML cards carry no decodable id, so such a path could not
+      dedup anyway, which is presumably why it does not exist.
