@@ -1,6 +1,8 @@
 import httpx
+import pytest
 from conftest import FIXTURES, load
 
+from olxscraper.backends.base import OlxError
 from olxscraper.config import Config
 from olxscraper.models import SearchFilters
 from olxscraper.service import OlxService
@@ -77,3 +79,51 @@ async def test_watch_flow_new_vs_known():
     assert 999001 in {a.id for a in first} and len(first) == 53
     second = await svc.check_watch("w1")
     assert second == []
+
+
+# --------------------------------------------------------------------------- #
+# lifecycle: OlxService owns the shared pool and closes everything (T-A2)
+# --------------------------------------------------------------------------- #
+
+async def test_service_aclose_is_safe_and_idempotent():
+    """No caller existed at all before T-A2; closing (twice) must not raise.
+    db_path=:memory: keeps this off ~/.local/share."""
+    svc = OlxService(Config(), db_path=":memory:")
+    await svc.aclose()
+    await svc.aclose()
+
+
+async def test_service_aclose_closes_pool_and_both_backends(monkeypatch):
+    svc = OlxService(Config(), db_path=":memory:")
+    called: list[str] = []
+
+    def spy(attr):
+        real = getattr(getattr(svc, attr), "aclose")
+
+        async def wrapper():
+            called.append(attr)
+            await real()
+        return wrapper
+
+    monkeypatch.setattr(svc.http_route, "aclose", spy("http_route"))
+    monkeypatch.setattr(svc.rest, "aclose", spy("rest"))
+    monkeypatch.setattr(svc.html, "aclose", spy("html"))
+    await svc.aclose()
+    assert called == ["http_route", "rest", "html"]
+    called.clear()
+    await svc.aclose()  # idempotent: no second round of closes, no exception
+    assert called == []
+
+
+async def test_requests_after_service_close_never_reopen_a_pool(local_server):
+    """The planner's repro, service-level: after aclose() a further request must
+    fail cleanly (OlxError) instead of quietly minting a new owned httpx pool."""
+    base, _ = local_server
+    cfg = Config(base_url=base, transport_chain=("httpx",))
+    svc = OlxService(cfg, db_path=":memory:")
+    res = await svc.http_route.fetch(f"{base}/ok")  # warm the shared pool
+    assert res.status_code == 200 and svc.http_route._client is not None
+    await svc.aclose()
+    with pytest.raises(OlxError):
+        await svc.search(SearchFilters(query="x"), 5)
+    assert svc.http_route._client is None

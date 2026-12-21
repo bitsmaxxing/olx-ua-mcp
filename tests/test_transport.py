@@ -1,6 +1,10 @@
+import asyncio
 import json
+import os
 import shutil
+import sys
 import tempfile
+import time
 
 import pytest
 from conftest import load
@@ -270,83 +274,6 @@ async def test_html_backend_uses_transport_chain():
 # the routes executed for real, against a local server (no OLX, no internet)
 # --------------------------------------------------------------------------- #
 
-@pytest.fixture
-def local_server():
-    """A tiny local HTTP server, no OLX and no internet. Routes:
-
-    * ``/ok``         -> 200 ``{"data": []}``
-    * ``/redir``      -> 301 ``Location: /ok`` (bare redirect, empty body)
-    * ``/loop``       -> 302 ``Location: /loop`` (redirect loop -> httpx TooManyRedirects)
-    * ``/apiok``      -> 200 REST body with ONE real offer (from the fixture files)
-    * ``/apiredir``   -> 301 ``Location: /apiok`` (the REST path behind a redirect)
-    * ``/html``       -> 200 a listing page with one ``l-card``
-    * ``/uk/list/...``-> 301 ``Location: /html`` (HtmlBackend.search's URL, redirected)
-    * anything else   -> 403
-    Records every User-Agent it received. ``/ok`` keeps its exact shape — four other
-    tests depend on its empty-data JSON."""
-    import json as _json
-    import threading
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    seen: list[str] = []
-    one_offer = _json.dumps({"data": load("rest_q_noutbuk.json")["data"][:1]}).encode()
-    card_page = ('<div data-testid="l-card"><div data-testid="ad-card-title"><h6>t</h6></div>'
-                 '<a data-testid="card-title-link" href="/d/uk/obyavlenie/x-ID1234567.html">x</a>'
-                 '<p data-testid="ad-price">1 грн.</p></div>').encode()
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            seen.append(self.headers.get("User-Agent", ""))
-            if self.path.startswith("/loop"):  # self-redirect: httpx raises TooManyRedirects
-                self.send_response(302)
-                self.send_header("Location", "/loop")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            if self.path.startswith("/redir"):  # bare 301 to /ok, like olx.ua without slash
-                self.send_response(301)
-                self.send_header("Location", "/ok")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            if self.path.startswith("/apiredir"):  # 301 into the one-offer REST body
-                self.send_response(301)
-                self.send_header("Location", "/apiok")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            if self.path.startswith("/uk/list/"):  # HtmlBackend.search's URL -> card page
-                self.send_response(301)
-                self.send_header("Location", "/html")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            if self.path.startswith("/apiok"):
-                body, status, ctype = one_offer, 200, "application/json"
-            elif self.path.startswith("/html"):
-                body, status, ctype = card_page, 200, "text/html; charset=utf-8"
-            elif self.path.startswith("/ok"):
-                body, status, ctype = b'{"data": []}', 200, "application/json"
-            else:
-                body, status, ctype = b"Request blocked", 403, "application/json"
-            self.send_response(status)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *args):  # keep pytest output clean
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        yield f"http://127.0.0.1:{server.server_address[1]}", seen
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
 @pytest.mark.skipif(shutil.which("curl") is None, reason="needs a system curl")
 async def test_real_curl_route_reads_status_and_body(local_server):
     base, seen = local_server
@@ -542,3 +469,133 @@ async def test_httpx_route_reuses_one_client(local_server):
     await route.aclose()
     assert route._client is None
     assert len(seen) == 2  # both requests went out
+
+
+# --------------------------------------------------------------------------- #
+# lifecycle: closed pools stay closed, cancelled curl dies (T-A2)
+# --------------------------------------------------------------------------- #
+
+async def test_httpx_aclose_twice_is_safe(local_server):
+    """OlxService and both route chains may each call aclose() on the shared pool;
+    the second (and third) call must be a silent no-op, not a double-close crash."""
+    base, _ = local_server
+    route = HttpxTransport(Config())
+    await route.fetch(f"{base}/ok")
+    await route.aclose()
+    await route.aclose()
+
+
+async def test_httpx_fetch_after_close_raises_and_never_reopens_the_pool(local_server):
+    """The planner's repro: after aclose() cleared _client, the next fetch silently
+    built a NEW owned pool that nobody would ever close. A closed route must refuse
+    (TransportFailure status=0, chain-degradable) and leave _client None."""
+    base, _ = local_server
+    route = HttpxTransport(Config())
+    await route.fetch(f"{base}/ok")
+    await route.aclose()
+    with pytest.raises(TransportFailure) as ei:
+        await route.fetch(f"{base}/ok")
+    assert ei.value.status == 0
+    assert route._client is None  # no new owned pool created behind our back
+
+
+async def test_chain_degrades_past_a_closed_httpx_route(local_server):
+    """A closed route is just another failed route: the chain must move on to the
+    next hop, not crash the caller."""
+    base, _ = local_server
+    dead = HttpxTransport(Config())
+    await dead.fetch(f"{base}/ok")
+    await dead.aclose()
+    second = FakeRoute("jina", HttpResult(200, '{"data": []}', via="jina"))
+    chain = ChainedTransport([dead, second])
+    res = await chain.fetch(f"{base}/ok")
+    assert res.via == "jina" and res.status_code == 200
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="checks /proc")
+async def test_cancelled_curl_request_kills_the_subprocess(tmp_path):
+    """A long-lived MCP server spawns one curl per request. If the request task is
+    cancelled, the old code left the child alive until its --max-time expired.
+    _run_curl must kill() the child on BaseException and re-raise the cancellation
+    unchanged (CancelledError, not TransportFailure)."""
+    pidfile = tmp_path / "pid"
+    shim = tmp_path / "curl"  # stands in for curl: announces its pid, then sleeps
+    shim.write_text(f"#!/bin/sh\necho $$ > {pidfile}\nsleep 3\n")
+    shim.chmod(0o755)
+    t = CurlTransport(Config(curl_path=str(shim)))
+    task = asyncio.create_task(t.fetch("https://www.olx.ua/api/v1/offers"))
+    while not pidfile.exists() and not task.done():
+        await asyncio.sleep(0.02)
+    assert pidfile.exists(), "shim never started"
+    pid = int(pidfile.read_text().strip())
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):  # cancellation must stay a cancellation
+        await task
+    # The child was killed, not orphaned: /proc/<pid> disappears once asyncio reaps
+    # it — far before the shim's own `sleep 3` would have ended.
+    deadline = time.monotonic() + 2.0
+    while os.path.exists(f"/proc/{pid}"):
+        if time.monotonic() > deadline:
+            pytest.fail(f"cancelled curl (pid {pid}) is still alive")
+        await asyncio.sleep(0.02)
+
+
+class SpyRoute:
+    """Transport double that also implements aclose, so tests can see who closes what."""
+
+    name = "spy"
+
+    def __init__(self):
+        self.closed = 0
+
+    async def fetch(self, url, params=None, headers=None, *, expect_json=False):
+        return HttpResult(200, '{"data": []}')
+
+    async def aclose(self):
+        self.closed += 1
+
+
+async def test_rest_client_never_closes_injected_transport_or_client(monkeypatch):
+    """OlxService owns the transport it injects into both backends (and the shared
+    pool inside it); RestClient.aclose() must leave it alone — otherwise one backend
+    would poison the other. Same rule for an injected httpx.AsyncClient."""
+    injected = SpyRoute()
+    await RestClient(Config(), transport=injected).aclose()
+    assert injected.closed == 0
+
+    import httpx
+    client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"data": []})))
+    try:
+        rc = RestClient(Config(), client=client)
+        await rc._get_json("https://www.olx.ua/api/v1/offers")
+        await rc.aclose()
+        assert not client.is_closed  # the client belongs to the caller
+    finally:
+        await client.aclose()
+
+
+async def test_rest_client_closes_its_own_lazy_transport(monkeypatch):
+    """RestClient(Config()) with no transport builds one for itself in _get_json —
+    that one, and only that one, is its responsibility to close."""
+    lazy = SpyRoute()
+    monkeypatch.setattr("olxscraper.backends.transport.build_transport", lambda cfg, **kw: lazy)
+    rc = RestClient(Config())
+    await rc._get_json("https://www.olx.ua/api/v1/offers")
+    assert rc._transport is lazy  # lazily created inside
+    await rc.aclose()
+    assert lazy.closed == 1
+
+
+async def test_html_backend_closes_its_own_lazy_transport_not_the_injected_one(monkeypatch):
+    injected = SpyRoute()
+    await HtmlBackend(Config(), transport=injected).aclose()
+    assert injected.closed == 0
+
+    lazy = SpyRoute()
+    monkeypatch.setattr("olxscraper.backends.transport.build_transport", lambda cfg, **kw: lazy)
+    hb2 = HtmlBackend(Config())
+    await hb2._get_html("https://www.olx.ua/uk/")  # triggers lazy creation
+    assert hb2._transport is lazy
+    await hb2.aclose()
+    assert lazy.closed == 1

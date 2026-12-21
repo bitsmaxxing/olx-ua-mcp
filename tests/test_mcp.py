@@ -48,3 +48,30 @@ async def test_watch_add_check_roundtrip(monkeypatch):
     assert again == []
     listed = await mcp_server.watch_list()
     assert listed and listed[0]["name"] == "nb"
+
+
+# --------------------------------------------------------------------------- #
+# lifecycle: the lifespan hook closes the singleton at server shutdown (T-A2)
+# --------------------------------------------------------------------------- #
+
+async def test_lifespan_closes_the_service_singleton(monkeypatch):
+    """Direct unit on the hook the SDK drives via Server(lifespan=...) around
+    run_stdio_async. A live singleton must be aclose()d when the server stops."""
+    closes: list[int] = []
+
+    class FakeService:
+        async def aclose(self):
+            closes.append(1)
+
+    monkeypatch.setattr(mcp_server, "_service", FakeService())
+    async with mcp_server._lifespan(mcp_server.mcp):
+        pass
+    assert closes == [1]
+
+
+async def test_lifespan_without_a_singleton_is_silent(monkeypatch):
+    """Server stopped before any tool call ran: _service is still None — the hook
+    must not blow up on shutdown (AttributeError would kill an otherwise clean exit)."""
+    monkeypatch.setattr(mcp_server, "_service", None)
+    async with mcp_server._lifespan(mcp_server.mcp):
+        pass
