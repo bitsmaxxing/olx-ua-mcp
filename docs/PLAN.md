@@ -75,9 +75,17 @@ Open list after the release:
       "url-only" in the model so nobody mistakes 0 for an id. The ad page itself does yield the id
       (`olx ad "<short-code url>"` → `id=937999758`, live 2026-12-21; `_extract_ad_id` already reads
       it from the footer, and the archived detail fixture pins it in a test).
-- [ ] fallback detail price: `price.label` came back `None` on a live ad 2026-12-21 (`parse_ad`
-      looks for `h4[data-testid=ad-price]`, then `p[data-testid=ad-price]`). Unresolved whether
-      that ad simply has no price or the selector has a hole — cards (`parse_cards`) do get a label.
+- [ ] **P1 — the highest-priority known fallback defect: the fallback detail loses the price.**
+      `parse_ad` reads `h4[data-testid=ad-price]`, then `p[data-testid=ad-price]`, but a detail page
+      carries no `data-testid="ad-price"` at all (0 occurrences in the archived
+      `tests/fixtures/html_ad_detail.html`, vs 52 on the archived listing page) — so it returns
+      `price.label = None` / `price.value = None` **offline, on the fixture**: this is a selector
+      hole, not "an ad that happens to have no price" (the live probe of 2026-12-21 showed the same).
+      The fixture does show the amount: `37 800 грн.` sits in a plain `<h3>` inside
+      `div[data-testid="ad-price-container"]`. Impact: an agent asking "how much is this ad" silently
+      gets `None` after a fallback. There is no price assertion for the detail in `tests/test_html.py`
+      (`test_ad_detail_fixture_full_parse` checks id/title/description/photos only), so start with a
+      test against the fixture, then confirm the selector on a live ad page before shipping.
 - [ ] `check_watch` has no HTML fallback (REST + retries only), so blocked REST makes it fail while
       `search` degrades. Now stated in README; decide whether the asymmetry stays or `watch_check`
       gets a degraded path — noting HTML cards carry no decodable id, so such a path could not

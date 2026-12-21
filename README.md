@@ -204,10 +204,13 @@ Breaking for anyone who imported it; there is no replacement constant.
 
 ### Worst-case latency
 
-A tool call now always returns within `call_deadline_s` (45 s), with data or with an
-`OlxError` — inside the ~60 s at which typical MCP clients abort an unresponsive tool, and
-with no unbounded hang (the "429 everywhere" search used to run ~290 s). Typical calls are
-still fast; only the pathological case is capped.
+Every tool call that goes to the network — `search`, `ad`, `categories`, `watch_check` — returns
+within `call_deadline_s` (45 s), with data or with an `OlxError`: inside the ~60 s at which typical
+MCP clients abort an unresponsive tool, and with no unbounded hang (the "429 everywhere" search used
+to run ~290 s). Typical calls are still fast; only the pathological case is capped. The two
+local-only tools, `watch_add` and `watch_list`, are uncapped by design, not by oversight: they are a
+synchronous SQLite call and `asyncio.wait_for` cannot interrupt one, so a deadline there would be an
+illusion — a wedged disk surfaces as an SQLite error instead.
 
 ## How requests are made (transport chain)
 
