@@ -6,7 +6,8 @@
 
 OLX.ua offers client for your AI agent: **MCP server**, **CLI** and **Python library**.
 
-MCP tools: `olx_categories` · `olx_search` · `olx_ad` · `olx_watch_add` · `olx_watch_check` · `olx_watch_list`.
+MCP tools: `categories` · `search` · `ad` · `watch_add` · `watch_check` · `watch_list`
+(no `olx_` prefix — clients already namespace tools by server name: `mcp__olx__search`).
 Primary backend is OLX's internal mobile REST API (one request = full ads); an HTML parser is the
 resilience fallback. **No seller phones are ever fetched.**
 
@@ -76,7 +77,7 @@ mcp_servers:
     args: ["olx-ua-mcp"]
     enabled: true
     tools:
-      include: [olx_categories, olx_search, olx_ad, olx_watch_add, olx_watch_check, olx_watch_list]
+      include: [categories, search, ad, watch_add, watch_check, watch_list]
 ```
 
 Or add it from the shell (`--args` must come last), then pick the tools interactively:
@@ -93,7 +94,7 @@ Then just ask your agent:
 > *Find LCD monitors under 5000 грн in Kyiv, newest first.*
 > *Add a watch for "rtx 3060" in Lviv and tell me when something new appears.*
 
-Watch dedup is persistent: `olx_watch_check` returns only never-seen ads (local SQLite,
+Watch dedup is persistent: `watch_check` returns only never-seen ads (local SQLite,
 `~/.local/share/olx-mcp/`).
 
 ## Use it as a CLI

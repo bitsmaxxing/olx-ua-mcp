@@ -19,13 +19,14 @@ def install_fake_service(monkeypatch):
 async def test_tools_registered():
     tools = await mcp_server.mcp.list_tools()
     names = {t.name for t in tools}
-    assert names == {"olx_categories", "olx_search", "olx_ad",
-                     "olx_watch_add", "olx_watch_check", "olx_watch_list"}
+    assert names == {"categories", "search", "ad",
+                     "watch_add", "watch_check", "watch_list"}
+    assert not any(n.startswith("olx_") for n in names), "server name already prefixes the tool"
 
 
 async def test_search_hides_seller_names(monkeypatch):
     install_fake_service(monkeypatch)
-    out = await mcp_server.olx_search(query="ноутбук", limit=5)
+    out = await mcp_server.search(query="ноутбук", limit=5)
     assert len(out) == 5
     assert all("seller" not in item for item in out)
     assert all(item["title"] and item["url"] for item in out)
@@ -33,17 +34,17 @@ async def test_search_hides_seller_names(monkeypatch):
 
 async def test_ad_tool_excludes_seller(monkeypatch):
     install_fake_service(monkeypatch)
-    ad = await mcp_server.olx_ad(id_or_url="941340660")
+    ad = await mcp_server.ad(id_or_url="941340660")
     assert ad["id"] == 941340660 and "seller" not in ad
 
 
 async def test_watch_add_check_roundtrip(monkeypatch):
     install_fake_service(monkeypatch)
-    msg = await mcp_server.olx_watch_add(name="nb", query="ноутбук", limit=10)
+    msg = await mcp_server.watch_add(name="nb", query="ноутбук", limit=10)
     assert "saved" in msg
-    first = await mcp_server.olx_watch_check("nb")
+    first = await mcp_server.watch_check("nb")
     assert len(first) > 0
-    again = await mcp_server.olx_watch_check("nb")
+    again = await mcp_server.watch_check("nb")
     assert again == []
-    listed = await mcp_server.olx_watch_list()
+    listed = await mcp_server.watch_list()
     assert listed and listed[0]["name"] == "nb"

@@ -1,5 +1,9 @@
 """MCP server exposing OLX tools (stdio). mcp SDK 2.x (MCPServer).
 
+Tool names carry no ``olx_`` prefix: MCP clients namespace tools by the server name
+already (Hermes, Claude Code, Codex -> ``mcp__olx__search``), so the prefix only
+repeated the word (``mcp__olx__olx_search``).
+
 Never print() to stdout here — stdout is the protocol channel; logs go to stderr.
 """
 from __future__ import annotations
@@ -46,14 +50,14 @@ def service() -> OlxService:
 
 
 @mcp.tool()
-async def olx_categories() -> list[dict]:
+async def categories() -> list[dict]:
     """List top-level OLX.ua categories (id + name). Start here for category searches."""
     with _guard():
         return [c.model_dump() for c in await service().categories()]
 
 
 @mcp.tool()
-async def olx_search(
+async def search(
     query: Annotated[str | None, Field(description="Free-text search, e.g. 'lcd монітор'")] = None,
     category_id: Annotated[int | None, Field(description="OLX numeric category id")] = None,
     city_id: Annotated[int | None, Field(description="OLX numeric city id (Київ=268)")] = None,
@@ -73,7 +77,7 @@ async def olx_search(
 
 
 @mcp.tool()
-async def olx_ad(
+async def ad(
     id_or_url: Annotated[str, Field(description="Numeric ad id or full OLX ad URL")],
 ) -> dict:
     """Full details of one ad: description, params, photos, delivery. Seller name is hidden."""
@@ -83,7 +87,7 @@ async def olx_ad(
 
 
 @mcp.tool()
-async def olx_watch_add(
+async def watch_add(
     name: Annotated[str, Field(min_length=1, max_length=60)],
     query: Annotated[str | None, Field(description="Search text for the saved watch")] = None,
     category_id: int | None = None,
@@ -97,8 +101,8 @@ async def olx_watch_add(
 
 
 @mcp.tool()
-async def olx_watch_check(
-    name: Annotated[str, Field(description="Watch name created by olx_watch_add")],
+async def watch_check(
+    name: Annotated[str, Field(description="Watch name created by watch_add")],
 ) -> list[dict]:
     """Re-run a saved watch; returns ONLY ads never seen before (dedup via SQLite)."""
     with _guard():
@@ -107,7 +111,7 @@ async def olx_watch_check(
 
 
 @mcp.tool()
-async def olx_watch_list() -> list[dict]:
+async def watch_list() -> list[dict]:
     """List saved watches with their filters and last check time."""
     return service().list_watches()
 

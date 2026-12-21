@@ -1,6 +1,6 @@
 [project]
 name = "olx-ua-mcp"
-version = "1.1.0"
+version = "2.0.0"
 description = "OLX.ua offers client: library, CLI and MCP server"
 readme = "README.md"
 requires-python = ">=3.10"
