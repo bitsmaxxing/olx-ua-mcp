@@ -4,10 +4,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import sys
+from dataclasses import replace
 
 from .backends.base import OlxError
+from .config import Config, parse_transport_chain
 from .models import SearchFilters
 from .service import OlxService
 
@@ -23,12 +24,19 @@ def _print_ads(ads, as_json: bool) -> None:
 
 
 async def _run(args) -> int:
-    if getattr(args, "transport", None):
-        # A per-invocation override of OLX_TRANSPORT_CHAIN. It must land in the environment
-        # before OlxService() builds a Config: Config.transport_chain reads the env via its
-        # default_factory, and both build_transport calls (rest + html) consume it there.
-        os.environ["OLX_TRANSPORT_CHAIN"] = args.transport
-    svc = OlxService(db_path=args.db)
+    transport = getattr(args, "transport", None)
+    if transport:
+        # --transport beats OLX_TRANSPORT_CHAIN for THIS command only. Hand the override to
+        # OlxService as an immutable Config rather than writing os.environ: olxscraper is an
+        # importable module, so an env write leaks into every later cli.main() in the same
+        # process (Config.transport_chain reads that env in its default_factory, and both
+        # build_transport calls consume it). Name validation stays where it is — in
+        # build_transport, which raises OlxError and main() turns into exit 3.
+        cfg = replace(Config(), transport_chain=parse_transport_chain(transport))
+        svc = OlxService(cfg, db_path=args.db)
+    else:
+        # No flag: let OlxService build Config() itself so OLX_TRANSPORT_CHAIN still applies.
+        svc = OlxService(db_path=args.db)
     try:
         return await _dispatch(svc, args)
     finally:

@@ -5,11 +5,18 @@ from dataclasses import dataclass, field
 DEFAULT_TRANSPORT_CHAIN = ("curl", "httpx", "jina")
 
 
+def parse_transport_chain(raw: str) -> tuple[str, ...]:
+    """Normalise a comma-separated transport list ("curl, httpx") into a tuple of
+    lowercased names, dropping blanks. Shared by the env path (_chain_from_env) and the
+    CLI --transport override so both accept exactly the same syntax."""
+    return tuple(part.strip().lower() for part in raw.split(",") if part.strip())
+
+
 def _chain_from_env() -> tuple[str, ...]:
     raw = os.environ.get("OLX_TRANSPORT_CHAIN", "").strip()
     if not raw:
         return DEFAULT_TRANSPORT_CHAIN
-    return tuple(part.strip().lower() for part in raw.split(",") if part.strip())
+    return parse_transport_chain(raw)
 
 
 @dataclass(frozen=True)
