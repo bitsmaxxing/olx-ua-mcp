@@ -94,3 +94,18 @@ async def test_watch_tools_on_a_closed_service_return_tool_error(monkeypatch):
         await mcp_server.watch_list()
     with pytest.raises(ToolError):
         await mcp_server.watch_add(name="w", query="x")
+
+
+def test_server_import_module_exists_at_the_declared_floor():
+    """The pyproject floor ``mcp[cli]>=2.0,<3`` is pinned to the FIRST mcp release that
+    exposes ``mcp.server.mcpserver`` — the very module mcp_server.py (and this test file)
+    import at top level. mcp 1.x imports fine but has NO such submodule (verified: absent in
+    1.2.0 and 1.16.0, present in 2.0.0), so a 1.x resolve means ImportError the moment the
+    server starts — and the suite never notices because it runs on an already-resolved 2.x.
+    This does not replace the floor; it makes the floor↔import coupling visible: if a future
+    mcp moves the module again, the import here breaks loudly instead of silently shipping a
+    dead floor. Keep them in sync."""
+    import importlib
+
+    mod = importlib.import_module("mcp.server.mcpserver")
+    assert hasattr(mod, "MCPServer")
