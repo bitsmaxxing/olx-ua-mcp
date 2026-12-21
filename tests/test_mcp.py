@@ -1,3 +1,5 @@
+import re
+
 import httpx
 import pytest
 from conftest import load
@@ -24,6 +26,27 @@ async def test_tools_registered():
     assert names == {"categories", "search", "ad",
                      "watch_add", "watch_check", "watch_list"}
     assert not any(n.startswith("olx_") for n in names), "server name already prefixes the tool"
+
+
+async def test_search_description_conditions_the_id_promise():
+    """T-A6: the old description promised `id` unconditionally, but live HTML-fallback
+    cards arrive with id=0 (OLX listing hrefs carry short codes like -ID11tKAm, not
+    numeric ids) — a model that trusts the description calls ad(id="0") and gets a
+    ToolError instead of following the perfectly good url. Pin the contract, not one
+    phrasing: some sentence of the description must pair the `id` mention with a
+    caveat (the fallback / the literal 0) AND point at `url`. Reverting to the
+    unconditional text leaves no such sentence and turns this red."""
+    tools = {t.name: t for t in await mcp_server.mcp.list_tools()}
+    desc = (tools["search"].description or "").lower()
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", desc) if s.strip()]
+    guarded = [s for s in sentences
+               if re.search(r"\bid\b", s)
+               and re.search(r"\bfallback\b|(?<![\w.])0(?![\w.])", s)
+               and re.search(r"\burl\b", s)]
+    assert guarded, (
+        "search's description promises `id` unconditionally: on the HTML fallback the "
+        "id is 0, so the id sentence must carry a caveat and steer the model to `url`"
+    )
 
 
 async def test_search_hides_seller_names(monkeypatch):

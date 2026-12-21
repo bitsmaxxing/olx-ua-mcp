@@ -80,7 +80,9 @@ async def search(
     sort: Annotated[str | None, Field(description="'created_time:desc' or 'relevance:desc'")] = None,
     limit: Annotated[int, Field(ge=1, le=100, description="Max ads to return")] = 20,
 ) -> list[dict]:
-    """Search OLX.ua offers. Returns compact ads (id, title, price, city, url) without seller names."""
+    """Search OLX.ua offers. Returns compact ads (id, title, price, city, url) without seller names.
+
+    On the HTML fallback, id is 0 and price.value null — follow the url; ad accepts it."""
     filters = SearchFilters(query=query, category_id=category_id, city_id=city_id,
                             price_from=price_from, price_to=price_to, sort=sort)
     with _guard():
@@ -94,7 +96,9 @@ async def search(
 async def ad(
     id_or_url: Annotated[str, Field(description="Numeric ad id or full OLX ad URL")],
 ) -> dict:
-    """Full details of one ad: description, params, photos, delivery. Seller name is hidden."""
+    """Full details of one ad: description, params, photos, delivery. Seller name is hidden.
+
+    If a card's id is 0, pass its url — the real id is recovered."""
     with _guard():
         ad = await service().ad(id_or_url)
     return ad.model_dump(mode="json", exclude={"seller"})
