@@ -36,6 +36,12 @@ What changed in behaviour:
   and retries go 4 → 2. The "429 everywhere" search went from 14 requests / ~290 s to ≤ 8
   requests / ≤ 45 s, and a spent budget is `RestBudgetExhausted` instead of a fake
   "HTTP 403, back off minutes".
+- **T-A4 (follow-up, same day)** — `olx … --transport curl,httpx` (flag after the subcommand)
+  overrides `OLX_TRANSPORT_CHAIN` per invocation; `OLX_API_VERSION` is a real `Version`-header
+  override; an unknown route name exits 3 instead of raising `ValueError`; a single-route chain
+  is now a real `ChainedTransport` (so it too pays the limiter and gets `chain_deadline_s`);
+  HTML chain faults are typed honestly (only 401/403/429 → `BlockedError`); dead public
+  `policy.RETRY_STATUS_HINT` deleted; mcp floor raised to `>=2.0,<3`.
 
 Verified live 2026-12-21: curl + its own UA → 200 (API 0.91 s, listing 1.6–2.9 s, 1 redirect);
 httpx + browser UA → 403.

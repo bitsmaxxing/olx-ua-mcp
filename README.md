@@ -108,6 +108,14 @@ olx watch add gpu --query "rtx 3060" --city-id 268
 olx watch check gpu             # only never-seen ads
 ```
 
+The library reads exactly three environment variables, all of them when a `Config` object is built:
+
+| Var | Effect |
+|---|---|
+| `OLX_TRANSPORT_CHAIN` | route order, e.g. `curl,httpx` (see *How requests are made*) |
+| `OLX_API_VERSION` | the `Version:` request header (default `v1.21`) |
+| `OLX_CURL_USER_AGENT` | let the curl route send `-A …`; unset means curl's own UA (see *How requests are made* for why that matters) |
+
 ## Breaking changes in 2.0.0
 
 ### MCP tool names: the `olx_` prefix is gone
@@ -175,6 +183,15 @@ redirect inside a fetch is a real request on top, capped by `max_redirects`.
   REST time budget … retry shortly", a real refusal says "OLX refused the API (HTTP 429,
   likely a temporary rate-limit) … back off". Previously any fallback failure could be
   reported as "HTTP 403, back off minutes" even when nothing refused.
+- The same honesty now applies to the HTML backend: a chain fault there becomes
+  `BlockedError` only when the status really is 401/403/429; a timeout or network fault is an
+  `OlxError`. Before T-A4 every HTML fault looked like a block.
+
+### `policy.RETRY_STATUS_HINT` is deleted
+
+`olxscraper.policy.RETRY_STATUS_HINT` (the string `"429/5xx"`) was public, never read by the
+library, and described a policy the code does not implement — the service retries **only** 429.
+Breaking for anyone who imported it; there is no replacement constant.
 
 ### Worst-case latency
 
@@ -208,7 +225,10 @@ When every route fails, the error names each one: `all routes failed: curl: HTTP
 Redirects *are* followed (curl `-L`, httpx `follow_redirects=True`) but capped at
 `max_redirects` (3): a real OLX redirect is one hop, so a loop costs a few requests and
 degrades to the next route instead of burning httpx's default 20+.
-Each extra hop goes through the rate limiter, so one call never becomes a burst.
+Rate limiting: `RestClient` acquires a token before the first REST hop, and a chain acquires
+before every hop after the first one it walks — and, since T-A4, before a lone route's only hop
+too (a chain pinned to one name is still a chain, so it also gets `chain_deadline_s`). One
+logical call never becomes a burst.
 The HTML fallback scrapes with the same chain minus `jina` (the proxy returns markdown,
 which the BeautifulSoup selectors cannot read) and always keeps `httpx` last. `curl` is
 used when it is on `PATH` (or set `Config(curl_path=...)`); without it the chain moves on
@@ -227,14 +247,16 @@ not a fresh timeout handed to each attempt:
 ```shell
 OLX_TRANSPORT_CHAIN=curl,httpx,jina olx search "монітор LCD"   # default
 OLX_TRANSPORT_CHAIN=curl,httpx        olx search "монітор LCD"  # no third-party hop
-OLX_TRANSPORT_CHAIN=httpx             olx search "монітор LCD"  # plain client only
+olx search "монітор LCD" --transport curl,httpx                 # same, one command only
 ```
 
-In 2.0.0 the chain is set by env var (or `Config(transport_chain=...)`) — the `olx` command
-has no flag for it. The HTML route list is *derived* from the chain, not copied
-(`html_routes()`): `jina` is dropped and `httpx` is always appended. So
-`OLX_TRANSPORT_CHAIN=jina` proxies only the REST calls; `categories()` and every HTML
-fallback still go out over `httpx`.
+The chain is set by env var, by `Config(transport_chain=...)`, or per command with
+`olx … --transport curl,httpx` (the flag goes *after* the subcommand, like `--json`), which
+overrides `OLX_TRANSPORT_CHAIN` for that invocation only. Valid names: `curl`, `httpx`, `jina`
+— a typo is reported as `error: unknown transport …` with exit 3, not a traceback. The HTML
+route list is *derived* from the chain, not copied (`html_routes()`): `jina` is dropped and
+`httpx` is always appended. So `--transport jina` proxies only the REST calls; `categories()`
+and every HTML fallback still go out over `httpx`.
 
 ### `jina` is a third-party hop — what that costs
 
@@ -255,7 +277,7 @@ fallback still go out over `httpx`.
 ```shell
 git clone https://github.com/maxkondor/olx-ua-mcp && cd olx-ua-mcp
 uv sync --dev
-uv run pytest                   # 118 offline tests, no network (CI: Python 3.10, 3.12–3.14)
+uv run pytest                   # 132 offline tests, no network (CI: Python 3.10, 3.12–3.14)
 uv run python scripts/smoke_mcp.py
 ```
 
@@ -286,7 +308,8 @@ src/olxscraper/
 
 ## API notes (verified 2026-12)
 
-- `GET /api/v1/offers` + `GET /api/v1/offers/<id>` with headers `X-Sitecode: olxua`, `Version: v1.21`.
+- `GET /api/v1/offers` + `GET /api/v1/offers/<id>` with headers `X-Sitecode: olxua`, `Version: v1.21`
+  (`OLX_API_VERSION` overrides the header when OLX bumps it).
 - Filter params are NOT wrapped in `search[...]` — the wrapped form is silently ignored.
 - `city_id` works; pagination by `offset` (links.next hrefs are signed/short-lived — do not chase them).
 - Rate limiting: OLX publishes no docs/headers (no Retry-After / X-RateLimit-*). Empirically
