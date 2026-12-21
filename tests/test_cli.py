@@ -54,6 +54,44 @@ def test_cli_closes_service_on_keyboard_interrupt(monkeypatch):
     assert state["closes"] == 1
 
 
+# --------------------------------------------------------------------------- #
+# p.3 (T-A4): --transport override + a typo becomes exit 3, never a traceback
+# --------------------------------------------------------------------------- #
+
+def test_cli_transport_flag_unknown_name_exits_3_without_traceback(monkeypatch, capsys):
+    # The REAL OlxService is constructed (no monkeypatching of it) — build_transport
+    # validates the --transport override and raises OlxError, which cli.main turns into
+    # exit 3. Construction does no HTTP, so this needs no network. setenv (rather than a
+    # bare delenv) registers the key so monkeypatch restores it even though cli._run
+    # mutates os.environ directly during the run.
+    monkeypatch.setenv("OLX_TRANSPORT_CHAIN", "curl,httpx,jina")
+    rc = cli.main(["search", "x", "--transport", "curl,jinaa", "--db", ":memory:"])
+    err = capsys.readouterr().err
+    assert rc == 3
+    assert "error: unknown transport" in err
+    assert "Traceback" not in err
+
+
+def test_cli_transport_flag_overrides_env_and_builds_the_chain(monkeypatch):
+    # --transport httpx must rewrite the chain for THIS command, beating the env value.
+    # Subclassing keeps the real __init__ (so build_transport sees the override) but stubs
+    # search -> zero network. The captured route proves the override landed.
+    from olxscraper.service import OlxService as RealService
+
+    captured: dict = {}
+
+    class _NoNetService(RealService):
+        async def search(self, filters, max_ads=None, *, use_cache=True):
+            captured["route"] = self.rest._transport.route_names
+            return []
+
+    monkeypatch.setenv("OLX_TRANSPORT_CHAIN", "curl,httpx,jina")
+    monkeypatch.setattr(cli, "OlxService", _NoNetService)
+    rc = cli.main(["search", "x", "--transport", "httpx", "--db", ":memory:"])
+    assert rc == 0
+    assert captured["route"] == ["httpx"]  # env override applied (env said curl,httpx,jina)
+
+
 # The real CLI in a child process with -W error::ResourceWarning: before T-A2 the
 # httpx keep-alive pool created by OlxService was never closed, so its sockets
 # died in gc and emitted ResourceWarning (which also lands on stderr and can
