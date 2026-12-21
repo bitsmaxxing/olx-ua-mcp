@@ -50,6 +50,16 @@ class TransportFailure(Exception):
         self.status = status
 
 
+def _is_route_failure(status: int) -> bool:
+    """Statuses that mean a route did *not* deliver a usable answer, so the chain
+    should move to the next hop: a bare 3xx (a redirect the route did not follow —
+    curl runs with ``-L`` and httpx with ``follow_redirects``, so neither should
+    surface one, but if one arrives the page behind it was never fetched), the
+    refusal codes (401/403/429) and any 5xx. Other 4xx — notably 404 — are real
+    answers and are NOT a route failure."""
+    return 300 <= status < 400 or status in FAILURE_STATUSES or status >= 500
+
+
 @dataclass
 class HttpResult:
     status_code: int
@@ -225,7 +235,10 @@ class HttpxTransport:
     async def _client_or_new(self):
         if self._client is None:
             import httpx
-            self._client = httpx.AsyncClient(timeout=self.cfg.timeout_s)
+            # follow_redirects=True: OLX answers trailing-slash-less listing URLs (e.g.
+            # /uk/list/q-noutbuk) with a bare 301 and an empty body; without it httpx
+            # hands that stub back and the caller reads an empty page.
+            self._client = httpx.AsyncClient(timeout=self.cfg.timeout_s, follow_redirects=True)
             self._owns_client = True
         return self._client
 
@@ -262,9 +275,9 @@ def _require_json(res: HttpResult, route: str) -> None:
 # --------------------------------------------------------------------------- #
 
 class ChainedTransport:
-    """Try routes in order; move on when a route is refused (401/403/429),
-    errors out (5xx, network, non-JSON body) . 404 and other 4xx are real
-    answers and are returned as-is.
+    """Try routes in order; move on when a route is refused (401/403/429), stalls on
+    a redirect it did not follow (3xx), or errors out (5xx, network, non-JSON body).
+    404 and other 4xx are real answers and are returned as-is.
 
     ``before_route`` (e.g. ``RateLimiter.acquire``) is awaited before every hop
     after the first: one logical call may become N requests to OLX, and the
@@ -294,7 +307,7 @@ class ChainedTransport:
                 failures.append(f"{link.name}: {exc}")
                 last_status = exc.status
                 continue
-            if res.status_code in FAILURE_STATUSES or res.status_code >= 500:
+            if _is_route_failure(res.status_code):
                 failures.append(f"{link.name}: HTTP {res.status_code}")
                 last_status = res.status_code
                 continue

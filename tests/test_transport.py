@@ -168,6 +168,25 @@ async def test_chain_returns_404_without_trying_next_route():
     assert res.status_code == 404 and not second.calls
 
 
+async def test_chain_moves_to_next_route_on_unfollowed_3xx():
+    # a route that hands back a bare 3xx never reached the final answer — try the next
+    first = FakeRoute("curl", HttpResult(301, "", via="curl"))
+    second = FakeRoute("jina", HttpResult(200, '{"data": []}', via="jina"))
+    chain = ChainedTransport([first, second])
+    res = await chain.fetch("https://www.olx.ua/uk/list/q-noutbuk", None, {})
+    assert res.via == "jina" and res.status_code == 200
+    assert len(first.calls) == 1 and len(second.calls) == 1
+
+
+async def test_chain_reports_3xx_status_in_aggregate_failure():
+    # every route stuck on a redirect: fail with the status in the message, like the 4xx case
+    chain = ChainedTransport([FakeRoute("httpx", HttpResult(301, "", via="httpx"))])
+    with pytest.raises(TransportFailure) as ei:
+        await chain.fetch("https://www.olx.ua/uk/list/q-noutbuk", None, {})
+    assert ei.value.status == 301
+    assert "httpx: HTTP 301" in str(ei.value)
+
+
 # --------------------------------------------------------------------------- #
 # wiring: config -> service -> rest/html
 # --------------------------------------------------------------------------- #
@@ -249,7 +268,8 @@ async def test_html_backend_uses_transport_chain():
 
 @pytest.fixture
 def local_server():
-    """Serves /ok -> 200 JSON, anything else -> 403; records the UA it received."""
+    """Serves /ok -> 200 JSON, /redir -> 301 to /ok, anything else -> 403; records
+    the UA it received."""
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -258,6 +278,14 @@ def local_server():
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             seen.append(self.headers.get("User-Agent", ""))
+            if self.path.startswith("/redir"):
+                # a bare 301 to /ok, exactly like https://www.olx.ua/uk/list/q-noutbuk
+                # (missing trailing slash) answers — empty body on purpose
+                self.send_response(301)
+                self.send_header("Location", "/ok")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             ok = self.path.startswith("/ok")
             body = b'{"data": []}' if ok else b"Request blocked"
             self.send_response(200 if ok else 403)
@@ -305,6 +333,40 @@ async def test_html_chain_survives_a_host_without_curl(local_server):
     chain = build_transport(cfg, names=html_routes(cfg))
     res = await chain.fetch(f"{base}/ok")
     assert res.via == "httpx" and res.status_code == 200
+
+
+async def test_httpx_route_follows_a_redirect(local_server):
+    base, _ = local_server
+    route = HttpxTransport(Config())
+    try:
+        res = await route.fetch(f"{base}/redir")
+    finally:
+        await route.aclose()
+    assert res.status_code == 200 and len(res.text) > 0
+
+
+async def test_html_chain_follows_a_redirect(local_server):
+    """The HTML fallback must reach the real page behind a trailing-slash 301,
+    not hand BeautifulSoup an empty body."""
+    base, _ = local_server
+    cfg = Config(curl_path="definitely-not-curl")
+    chain = build_transport(cfg, names=html_routes(cfg))
+    res = await chain.fetch(f"{base}/redir")
+    assert res.via == "httpx" and res.status_code == 200
+    assert res.json() == {"data": []}
+
+
+async def test_rest_client_follows_a_redirect_to_json(local_server):
+    """A REST route behind a 301 must return the parsed body, not raise the
+    misleading 'non-JSON response' error."""
+    base, _ = local_server
+    route = HttpxTransport(Config())
+    try:
+        rest = RestClient(Config(), transport=route, limiter=None)
+        data = await rest._get_json(f"{base}/redir")
+    finally:
+        await route.aclose()
+    assert data == {"data": []}
 
 
 async def test_httpx_route_reuses_one_client(local_server):
