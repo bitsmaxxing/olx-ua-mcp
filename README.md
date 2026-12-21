@@ -8,8 +8,11 @@ OLX.ua offers client for your AI agent: **MCP server**, **CLI** and **Python lib
 
 MCP tools: `categories` · `search` · `ad` · `watch_add` · `watch_check` · `watch_list`
 (no `olx_` prefix — clients already namespace tools by server name: `mcp__olx__search`).
-Primary backend is OLX's internal mobile REST API (one request = full ads); an HTML parser is the
-resilience fallback. **No seller phones are ever fetched.**
+Primary backend is OLX's internal mobile REST API — one request per page of 40 ads, so a search of
+up to 40 ads costs one call (the hard cap is 100). The HTML parser is the resilience fallback and
+it is weaker by construction: a fallback card has no numeric ad id, and neither a card nor a detail
+page has a numeric price (see *Status / limitations*).
+**No seller phones are ever fetched.**
 
 ## Quick start: add to your AI agent
 
