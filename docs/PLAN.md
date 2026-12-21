@@ -52,9 +52,19 @@ Open list after the release:
       inside the final `all routes failed: …` message.
 - [ ] delete the legacy `if self._client is not None` branch in `backends/rest.py`: it is the
       injected-mock path, duplicates the status→exception mapping, and ignores the `Config`
-      hop budget and redirect cap (an injected client carries whatever its caller set).
+      hop budget and redirect cap (an injected client carries whatever its caller set). A twin of
+      that branch exists in `backends/html.py`, so both backends carry it.
 - [ ] request accounting: the budget tests count route *fetches*, not real requests — with one
       redirect per fetch (measured: 1 on listing URLs) 8 fetches ≈ 16 requests to OLX; the hard
       cap is `max_redirects` + 1 per fetch.
 - [ ] optional insurance "auto-retry with curl's own UA": the conclusion
       *curl + own UA = 200, httpx = 403* is dated 2026-12 and was checked from one host.
+- [ ] decide whether the config surface should be reachable from outside the library: budgets
+      (`transport_hop_timeout_s` … `call_deadline_s`, `max_redirects`) and `curl_path` have no env
+      var and no CLI/MCP argument, so a `uvx` user gets fixed numbers while the README documents
+      them as knobs. Either add env plumbing or keep the README's "library-only" disclaimer — but
+      this is a planner decision, not a docs one.
+- [ ] re-check `jina_hop_timeout_s = 12`: it is justified by an external "median ~7.9 s" comment,
+      while Jina's own `X-Timeout` default is 10 s and we never send `X-Timeout` — so the reserve
+      over Jina's own page-load wait is only ~2 s. Verify on the first real `jina` hit; if it
+      bites, either send `X-Timeout` explicitly or raise the hop (chain invariant permitting).

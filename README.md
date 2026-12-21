@@ -163,6 +163,12 @@ Two invariants hold those numbers together, and both are asserted in `tests/test
 hop is supposed to degrade to the next route, not to demand a bigger timeout; real OLX
 failures are fast (a 403 lands in ~1 s, the API answers in ~0.9 s).
 
+Apart from the route chain (`OLX_TRANSPORT_CHAIN` / `--transport`), `OLX_API_VERSION` and
+`OLX_CURL_USER_AGENT`, nothing here is reachable from outside code: no budget has an env var, and
+neither `olx` nor `olx-ua-mcp` takes config arguments — a `uvx`/pip install runs with exactly the
+numbers in the table. Retuning them (or `curl_path`) means using the library and passing your own
+`Config`.
+
 ### `RetryTransport` makes 2 attempts, not 4
 
 `OlxService` builds `RetryTransport(max_attempts=2)` instead of the library default of 4, so
@@ -277,7 +283,7 @@ and every HTML fallback still go out over `httpx`.
 ```shell
 git clone https://github.com/maxkondor/olx-ua-mcp && cd olx-ua-mcp
 uv sync --dev
-uv run pytest                   # 132 offline tests, no network (CI: Python 3.10, 3.12–3.14)
+uv run pytest                   # offline tests, no network (CI: Python 3.10, 3.12–3.14)
 uv run python scripts/smoke_mcp.py
 ```
 
@@ -321,5 +327,10 @@ src/olxscraper/
 ## Status / limitations
 
 - Watch dedup is per local SQLite; views/ratings/seller-reviews are JS-only and unsupported.
-- HTML fallback covers search/details; deep category browse is REST-only.
-- Category ids: top menu only (18), not the full tree.
+- The HTML fallback covers search and ad details. The category catalog is **not** a fallback at
+  all: `/api/v1/categories` is dead (answers "access denied") and `RestClient.categories()` raises
+  `NotImplementedError`, so categories are parsed out of the home page's top menu
+  (`home-categories-menu-row`), promo links skipped — 16 of them in the archived capture the
+  parser is tested against.
+- Sub-category browse exists in **neither** backend: pick a top-level `category_id` and filter it
+  with `search`. The set is OLX's home menu, so it moves when OLX moves it.
