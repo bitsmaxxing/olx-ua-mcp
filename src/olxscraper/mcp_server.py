@@ -111,7 +111,8 @@ async def watch_add(
 ) -> str:
     """Save a search as a persistent watch (SQLite) for later new-ads checks."""
     filters = SearchFilters(query=query, category_id=category_id, city_id=city_id, price_to=price_to)
-    return await service().add_watch(name, filters, limit)
+    with _guard():
+        return await service().add_watch(name, filters, limit)
 
 
 @mcp.tool()
@@ -127,7 +128,8 @@ async def watch_check(
 @mcp.tool()
 async def watch_list() -> list[dict]:
     """List saved watches with their filters and last check time."""
-    return service().list_watches()
+    with _guard():
+        return service().list_watches()
 
 
 def main() -> None:

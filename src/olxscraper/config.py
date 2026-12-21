@@ -24,7 +24,29 @@ class Config:
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36"
     )
-    timeout_s: float = 20.0
+    # Time budgets. These replace the old single timeout_s, which conflated "one hop",
+    # "one chain pass" and "one logical call". Split out so the MCP contract (a client
+    # kills an unknown tool at ~60s) can be guaranteed while OLX's own endpoints stay fast:
+    #   transport_hop_timeout_s — curl --max-time and the httpx client for a *single*
+    #     OLX request. OLX/curl answer in well under a second on a good hop, so 8s is a
+    #     generous network allowance, not a tuning knob.
+    #   jina_hop_timeout_s — the r.jina.ai reader proxy is a separate third-party service
+    #     (its documented median read latency is ~7.9s), so it gets its own, larger hop
+    #     budget instead of being strangled by the fast OLX one.
+    #   chain_deadline_s — one walk through the whole route chain (curl→httpx→jina). With
+    #     the hop budgets above a slow chain can't exceed this before we give up and let the
+    #     caller fall back.
+    #   call_deadline_s — the ENTIRE logical call (route-chain retries AND the HTML
+    #     fallback). This is the number MCP sees, so it stays comfortably under the ~60s
+    #     most clients use to abort an unresponsive tool.
+    transport_hop_timeout_s: float = 8.0
+    jina_hop_timeout_s: float = 18.0
+    chain_deadline_s: float = 18.0
+    call_deadline_s: float = 40.0
+    # Redirect cap. httpx defaulted to 20 (→ up to 21 requests on ONE hop, and curl follows
+    # every redirect by default); a real OLX redirect is 1 hop, so 3 is already generous and
+    # a redirect loop degrades to the next route fast instead of looping ~20 times.
+    max_redirects: int = 3
     # HTTP routes in order of preference (see backends/transport.py): "curl" shells
     # out to system curl (the stack OLX accepts on datacenter IPs), "httpx" is the
     # plain client (fine on a residential IP), "jina" retries through the r.jina.ai

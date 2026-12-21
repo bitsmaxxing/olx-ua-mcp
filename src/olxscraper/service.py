@@ -1,7 +1,9 @@
 """Facade used by both the CLI and the MCP server. All orchestration lives here."""
 from __future__ import annotations
 
+import asyncio
 import re
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from .backends.base import BlockedError, NotFoundError, OlxError
@@ -31,7 +33,10 @@ class OlxService:
         self.cfg = cfg or Config()
         self.store = Store(db_path if db_path is not None else _DEFAULT_DB)
         self.limiter = RateLimiter(self.cfg.rate_interval_s)
-        self.retry = RetryTransport(is_transient=_is_transient)
+        # 2 attempts, not the default 4: with a 3-route chain the retry layer was the
+        # biggest request multiplier (4 x 3 = 12 REST requests per logical call before the
+        # HTML fallback). 2 x 3 + 2 = 8 requests worst case (T-A3).
+        self.retry = RetryTransport(max_attempts=2, is_transient=_is_transient)
         if http_client is None:
             # one httpx connection pool and one rate limiter shared by both chains:
             # a chain may fire several requests per logical call, and each hop is a
@@ -57,11 +62,50 @@ class OlxService:
         if self._closed:
             return
         self._closed = True
-        if self.http_route is not None:
-            await self.http_route.aclose()
-        await self.rest.aclose()
-        await self.html.aclose()
-        self.store.close()
+        # store.close() goes in finally: _closed is already True, so if a route close()
+        # raised we must NOT leak the sqlite connection — a second aclose() early-returns
+        # and would otherwise never reach store.close(). No suppress() around the steps:
+        # swallowing them would hide real bugs (the caller sees the first failure; the
+        # database is still guaranteed to close).
+        try:
+            if self.http_route is not None:
+                await self.http_route.aclose()
+            await self.rest.aclose()
+            await self.html.aclose()
+        finally:
+            self.store.close()
+
+    def _ensure_open(self) -> None:
+        """Refuse use after shutdown. Every public entry point starts with this so a
+        closed service raises OlxError — which cli.py (exit 3) and mcp_server (_guard)
+        already translate — instead of a raw sqlite3.ProgrammingError that escapes both.
+        (P1: after aclose(), list_watches/check_watch/add_watch crashed on a closed
+        connection regardless of the transport chain; on the default curl,httpx,jina
+        chain search() would even go to the network via curl before dying at store.)"""
+        if self._closed:
+            raise OlxError("OlxService is closed (server shutting down); reconnect and retry")
+
+    # ---- time budget ----------------------------------------------------
+    async def _within_deadline(self, what: str, func: Callable[..., Awaitable], /,
+                               *args, **kwargs):
+        """Bound one whole logical call — route-chain retries AND the HTML fallback — by
+        ``cfg.call_deadline_s`` so the facade always returns (data or ``OlxError``) well
+        inside the ~60s most MCP clients abort an unresponsive tool at.
+
+        ``asyncio.wait_for`` raises ``asyncio.TimeoutError``, which on Python 3.11+ is a
+        subclass of ``OSError`` (it is NOT on 3.10). We catch it via the ``asyncio`` name so
+        the behaviour is identical across the CI matrix, and convert to ``OlxError`` — the
+        type both ``cli.py`` (exit 3) and ``mcp_server`` (``ToolError``) already handle. We
+        deliberately do NOT raise ``BlockedError``: a slow call is not a block and must not
+        trigger the HTML fallback. ``asyncio.CancelledError`` is a ``BaseException`` and is
+        left to propagate untouched (a client-side cancel still tears down the curl child)."""
+        try:
+            return await asyncio.wait_for(func(*args, **kwargs), self.cfg.call_deadline_s)
+        except asyncio.TimeoutError as exc:
+            raise OlxError(
+                f"{what}: gave up after the {self.cfg.call_deadline_s:g}s call budget — every "
+                "route is slow or unreachable. This is a timeout, not a block: retry later."
+            ) from exc
 
     # ---- search ---------------------------------------------------------
     def _clamp(self, max_ads: int | None) -> int:
@@ -69,6 +113,12 @@ class OlxService:
 
     async def search(self, filters: SearchFilters, max_ads: int | None = None,
                      *, use_cache: bool = True) -> list[AdSummary]:
+        self._ensure_open()  # refuse before any network/store work (P1)
+        return await self._within_deadline(
+            "search", self._search, filters, max_ads, use_cache=use_cache)
+
+    async def _search(self, filters: SearchFilters, max_ads: int | None,
+                      *, use_cache: bool) -> list[AdSummary]:
         n = min(self._clamp(max_ads), self.cfg.max_ads_hard_limit)
         key = (json_dumps_sorted(filters), n)
         if use_cache:
@@ -90,6 +140,10 @@ class OlxService:
         return ads
 
     async def ad(self, id_or_url: str | int) -> AdFull:
+        self._ensure_open()  # refuse before any network/store work (P1)
+        return await self._within_deadline("ad", self._ad, id_or_url)
+
+    async def _ad(self, id_or_url: str | int) -> AdFull:
         s = str(id_or_url).strip()
         if s.isdigit():
             ad_id = int(s)
@@ -110,6 +164,10 @@ class OlxService:
         raise OlxError(f"cannot parse ad id from {s!r}")
 
     async def categories(self) -> list[Category]:
+        self._ensure_open()  # refuse before any network/store work (P1)
+        return await self._within_deadline("categories", self._categories)
+
+    async def _categories(self) -> list[Category]:
         cached = self._cache.get(("categories",))
         if cached is not None:
             return cached  # type: ignore[return-value]
@@ -119,13 +177,19 @@ class OlxService:
 
     # ---- watches --------------------------------------------------------
     async def add_watch(self, name: str, filters: SearchFilters, max_ads: int = 40) -> str:
+        self._ensure_open()  # sqlite is the first operation here (P1)
         self.store.add_watch(name, filters.model_dump(mode="json", exclude_none=True), max_ads)
         return f"watch '{name}' saved"
 
     def list_watches(self) -> list[dict]:
+        self._ensure_open()  # sqlite is the first operation here (P1)
         return self.store.list_watches()
 
     async def check_watch(self, name: str) -> list[AdFull]:
+        self._ensure_open()  # sqlite is the first operation here (P1)
+        return await self._within_deadline("check_watch", self._check_watch, name)
+
+    async def _check_watch(self, name: str) -> list[AdFull]:
         w = self.store.get_watch(name)
         if not w:
             raise OlxError(f"unknown watch '{name}'")

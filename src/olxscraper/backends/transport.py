@@ -34,9 +34,11 @@ import contextlib
 import json
 import os
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlencode
+
+from ..config import Config
 
 FAILURE_STATUSES = (401, 403, 429)
 JINA_MARKER = "Markdown Content:"
@@ -102,11 +104,17 @@ def _curl_args(url: str, headers: dict, cfg, body_path: str) -> list[str]:
     ``-A`` is deliberately absent: OLX 403s a browser User-Agent coming off curl's TLS
     stack on ``/api/v1/offers/<id>`` (200 with curl's own UA). Only the API headers are
     forwarded. Likewise no ``--http1.1`` — that ALPN gets 403 everywhere.
+
+    Budgets (T-A3): ``--max-time`` is the per-hop budget; ``--connect-timeout`` is capped
+    at 5s so a stalled TCP handshake can't eat the whole hop; ``--max-redirs`` replaces
+    curl's default of following redirects without limit.
     """
+    hop = cfg.transport_hop_timeout_s
     args = [
         cfg.curl_path, "-sS", "--compressed", "-L",
-        "--connect-timeout", f"{min(10.0, cfg.timeout_s):g}",
-        "--max-time", f"{cfg.timeout_s:g}",
+        "--connect-timeout", f"{min(5.0, hop):g}",
+        "--max-time", f"{hop:g}",
+        "--max-redirs", f"{cfg.max_redirects:g}",
         "-o", body_path, "-w", "%{http_code}",
     ]
     if cfg.curl_user_agent:
@@ -246,8 +254,11 @@ class JinaTransport:
                     headers: dict | None = None, *,
                     expect_json: bool = False) -> HttpResult:
         target = f"{self.cfg.jina_base.rstrip('/')}/{_full_url(url, params)}"
+        # r.jina.ai is an external reader proxy, not OLX — give curl the dedicated jina hop
+        # budget. dataclasses.replace keeps transport_chain/headers/... identical otherwise.
+        jina_cfg = replace(self.cfg, transport_hop_timeout_s=self.cfg.jina_hop_timeout_s)
         # the proxy fetches with its own client; only the API headers are forwarded
-        res = await self._runner(target, headers or self.cfg.headers, self.cfg)
+        res = await self._runner(target, headers or self.cfg.headers, jina_cfg)
         if res.status_code != 200:
             raise TransportFailure(f"jina: HTTP {res.status_code}", status=res.status_code)
         if expect_json:
@@ -281,7 +292,11 @@ class HttpxTransport:
             # follow_redirects=True: OLX answers trailing-slash-less listing URLs (e.g.
             # /uk/list/q-noutbuk) with a bare 301 and an empty body; without it httpx
             # hands that stub back and the caller reads an empty page.
-            self._client = httpx.AsyncClient(timeout=self.cfg.timeout_s, follow_redirects=True)
+            # max_redirects caps the hop: httpx's default of 20 let a redirect loop cost
+            # up to 21 requests on ONE route (see Config.max_redirects, T-A3).
+            self._client = httpx.AsyncClient(
+                timeout=self.cfg.transport_hop_timeout_s, follow_redirects=True,
+                max_redirects=self.cfg.max_redirects)
             self._owns_client = True
         return self._client
 
@@ -348,9 +363,13 @@ class ChainedTransport:
 
     name = "chain"
 
-    def __init__(self, links: list[Transport], before_route=None):
+    def __init__(self, links: list[Transport], before_route=None, cfg=None):
         self.links = list(links)
         self._before_route = before_route
+        # cfg is only needed for chain_deadline_s. OlxService/build_transport pass their
+        # own; a chain built without one (a handful of unit tests) falls back to the
+        # Config default of 18s, which is generous for the in-memory stubs they drive.
+        self.cfg = cfg if cfg is not None else Config()
 
     async def _next_hop(self) -> None:
         if self._before_route is not None:
@@ -359,26 +378,52 @@ class ChainedTransport:
     async def fetch(self, url: str, params: dict | None = None,
                     headers: dict | None = None, *,
                     expect_json: bool = False) -> HttpResult:
-        failures: list[str] = []
-        last_status: int | None = None
+        # One walk through the route chain is capped by chain_deadline_s. The walk reports
+        # its progress through `seen`/`status` so that when wait_for cancels it we can still
+        # name the routes that already failed and the last HTTP status we saw.
+        #
+        # asyncio.wait_for raises asyncio.TimeoutError — which on Python 3.11+ is a subclass
+        # of OSError (it is NOT on 3.10). We convert it HERE, at the wrapper, into our own
+        # TransportFailure so the timeout never reaches the `except OSError` handlers inside
+        # the curl route or in rest.py; that is what keeps the chain's behaviour identical on
+        # every interpreter in the CI matrix (see tests/test_budgets.py). asyncio.CancelledError
+        # is a BaseException and is deliberately NOT caught here: it propagates so a cancelled
+        # curl child still reaches _run_curl's kill-on-cancel path (T-A2).
+        seen: list[str] = []
+        status: list[int | None] = [None]
+        try:
+            return await asyncio.wait_for(
+                self._walk(url, params, headers, seen, status, expect_json=expect_json),
+                self.cfg.chain_deadline_s,
+            )
+        except asyncio.TimeoutError as exc:
+            detail = "; ".join(seen) if seen else "no route reported yet"
+            raise TransportFailure(
+                f"chain: deadline {self.cfg.chain_deadline_s:g}s exceeded: {detail}",
+                status=status[0] or 0,
+            ) from exc
+
+    async def _walk(self, url: str, params: dict | None, headers: dict | None,
+                    seen: list[str], status: list[int | None], *,
+                    expect_json: bool) -> HttpResult:
         for index, link in enumerate(self.links):
             if index:
                 await self._next_hop()
             try:
                 res = await link.fetch(url, params, headers, expect_json=expect_json)
             except TransportFailure as exc:
-                failures.append(f"{link.name}: {exc}")
-                last_status = exc.status
+                seen.append(f"{link.name}: {exc}")
+                status[0] = exc.status
                 continue
             if _is_route_failure(res.status_code):
-                failures.append(f"{link.name}: HTTP {res.status_code}")
-                last_status = res.status_code
+                seen.append(f"{link.name}: HTTP {res.status_code}")
+                status[0] = res.status_code
                 continue
             return res
-        if not failures:
-            failures.append("no transports configured")
+        if not seen:
+            seen.append("no transports configured")
         # every route's verdict in one line: "all routes failed: curl: HTTP 403; jina: ..."
-        raise TransportFailure("all routes failed: " + "; ".join(failures), status=last_status)
+        raise TransportFailure("all routes failed: " + "; ".join(seen), status=status[0])
 
     async def aclose(self) -> None:
         """aclose() every link that supports it. Links may be shared between chains
@@ -418,4 +463,4 @@ def build_transport(cfg, names: tuple[str, ...] | list[str] | None = None,
             raise ValueError(f"unknown transport {name!r} (use curl|jina|httpx)")
     if not links:
         links.append(http_route if http_route is not None else HttpxTransport(cfg))
-    return links[0] if len(links) == 1 else ChainedTransport(links, before_route=before_route)
+    return links[0] if len(links) == 1 else ChainedTransport(links, before_route=before_route, cfg=cfg)
