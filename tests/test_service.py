@@ -98,7 +98,7 @@ async def test_service_aclose_closes_pool_and_both_backends(monkeypatch):
     called: list[str] = []
 
     def spy(attr):
-        real = getattr(getattr(svc, attr), "aclose")
+        real = getattr(svc, attr).aclose
 
         async def wrapper():
             called.append(attr)

@@ -30,6 +30,7 @@ The chain order is set by ``Config.transport_chain`` (env
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import tempfile
@@ -130,8 +131,8 @@ async def _run_curl(url: str, headers: dict, cfg) -> HttpResult:
     ``$TMPDIR``) and an ``OSError`` while reading the body — is the same class of hole as
     the httpx ``TooManyRedirects`` one: the chain must degrade, not crash the caller with a
     raw traceback that ``cli.py`` / ``mcp_server`` never catch. ``asyncio.CancelledError``
-    is a ``BaseException`` and is deliberately not caught here; ``status == 0`` semantics
-    are unchanged."""
+    is a ``BaseException``: it is passed straight back to the canceller (only after the
+    child curl is killed, see below); ``status == 0`` semantics are unchanged."""
     try:
         tmp = tempfile.TemporaryDirectory(prefix="olx-curl-")
     except OSError as exc:  # $TMPDIR read-only or vanished: cannot even stage the body
@@ -146,7 +147,17 @@ async def _run_curl(url: str, headers: dict, cfg) -> HttpResult:
             raise TransportFailure(f"curl not found: {cfg.curl_path}", status=0) from exc
         except OSError as exc:  # PermissionError (no +x), fork/exec EAGAIN, ...
             raise TransportFailure(f"curl failed to start: {exc}", status=0) from exc
-        out, err = await proc.communicate()
+        try:
+            out, err = await proc.communicate()
+        except BaseException:
+            # A long-lived MCP server spawns one curl per request; when the request
+            # task is cancelled, asyncio only cancels the *await* and leaves the
+            # child running until its --max-time expires. Kill it, then re-raise —
+            # deliberately NOT folded into TransportFailure: asyncio.CancelledError
+            # is a BaseException and must stay a cancellation.
+            with contextlib.suppress(ProcessLookupError):  # child died in the meantime
+                proc.kill()
+            raise
         code_text = (out or b"").decode("utf-8", "replace").strip()
         try:
             status = int(code_text or "0")
@@ -262,6 +273,7 @@ class HttpxTransport:
         self.cfg = cfg
         self._client = client
         self._owns_client = False
+        self._closed = False
 
     async def _client_or_new(self):
         if self._client is None:
@@ -274,6 +286,13 @@ class HttpxTransport:
         return self._client
 
     async def aclose(self) -> None:
+        """Close the owned pool. Idempotent: OlxService owns the shared route, but
+        every ChainedTransport wrapping it also aclose()s its links, so one route
+        legitimately gets closed several times. A closed route stays closed —
+        fetch() refuses instead of minting a new pool nobody would ever close."""
+        if self._closed:
+            return
+        self._closed = True
         if self._client is not None and self._owns_client:
             await self._client.aclose()
             self._client = None
@@ -282,6 +301,11 @@ class HttpxTransport:
     async def fetch(self, url: str, params: dict | None = None,
                     headers: dict | None = None, *,
                     expect_json: bool = False) -> HttpResult:
+        if self._closed:
+            # status=0 like any network fault: RestClient maps it to OlxError and
+            # ChainedTransport degrades past this link — but the point of refusing
+            # (not reopening) is that a closed service cannot resurrect its pool.
+            raise TransportFailure("httpx: transport is closed", status=0)
         import httpx
         client = await self._client_or_new()
         try:
@@ -357,6 +381,9 @@ class ChainedTransport:
         raise TransportFailure("all routes failed: " + "; ".join(failures), status=last_status)
 
     async def aclose(self) -> None:
+        """aclose() every link that supports it. Links may be shared between chains
+        (one httpx pool serves both rest and html), so closes overlap — that is safe
+        because HttpxTransport.aclose() is idempotent and a closed route stays closed."""
         for link in self.links:
             close = getattr(link, "aclose", None)
             if close is not None:

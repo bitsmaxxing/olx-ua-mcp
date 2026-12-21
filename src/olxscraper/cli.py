@@ -23,6 +23,16 @@ def _print_ads(ads, as_json: bool) -> None:
 
 async def _run(args) -> int:
     svc = OlxService(db_path=args.db)
+    try:
+        return await _dispatch(svc, args)
+    finally:
+        # closes the shared httpx pool + sqlite on success, on OlxError (exit 3)
+        # and on Ctrl+C (exit 130) alike — without it an unclosed keep-alive pool
+        # ResourceWarnings at gc and pollutes stderr next to --json output.
+        await svc.aclose()
+
+
+async def _dispatch(svc: OlxService, args) -> int:
     if args.cmd == "categories":
         for c in await svc.categories():
             print(f"{c.id:>6}  {c.name}")

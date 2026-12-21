@@ -97,7 +97,7 @@ def test_cli_run_leaves_no_resource_warning(tmp_path):
     env = {**os.environ, "PYTHONPATH": str(SRC)}
     proc = subprocess.run(
         [sys.executable, "-W", "error::ResourceWarning", str(runner)],
-        capture_output=True, text=True, timeout=90, env=env)
+        capture_output=True, text=True, timeout=90, env=env, check=False)
     assert "[]" in proc.stdout  # the CLI really ran and served the answer
     assert "ResourceWarning" not in proc.stderr, proc.stderr
     assert proc.returncode == 0, proc.stderr

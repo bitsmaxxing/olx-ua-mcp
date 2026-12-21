@@ -9,6 +9,7 @@ Never print() to stdout here — stdout is the protocol channel; logs go to stde
 from __future__ import annotations
 
 import logging
+from contextlib import asynccontextmanager
 from typing import Annotated
 
 from mcp.server.mcpserver import MCPServer
@@ -34,9 +35,22 @@ def _guard():
 
 logging.basicConfig(format="%(levelname)s %(name)s: %(message)s")  # -> stderr
 
+
+@asynccontextmanager
+async def _lifespan(app):
+    """Shutdown hook the SDK runs around the whole server loop (MCPServer ->
+    lifespan_wrapper -> Server(lifespan=...) -> run_stdio_async), so it fires on
+    every stdio stop and releases the service's httpx pool + sqlite. Remember:
+    nothing may be printed here — stdout is the protocol channel."""
+    yield
+    if _service is not None:
+        await _service.aclose()
+
+
 mcp = MCPServer(
     "olx",
     instructions="OLX.ua marketplace: search offers, inspect one ad, monitor saved watches.",
+    lifespan=_lifespan,
 )
 
 _service: OlxService | None = None

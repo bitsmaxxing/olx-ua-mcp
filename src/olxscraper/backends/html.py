@@ -33,12 +33,21 @@ class HtmlBackend:
         self.cfg = cfg
         self._client = client  # httpx.AsyncClient injected (tests reuse mocks)
         self._transport = transport
+        # True only for a chain build_transport() created for us inside _get_html;
+        # an injected transport belongs to OlxService and must stay open.
+        self._owns_transport = False
+
+    async def aclose(self) -> None:
+        """Close the route chain this backend created for itself, if any."""
+        if self._transport is not None and self._owns_transport:
+            await self._transport.aclose()
 
     async def _get_html(self, url: str) -> str:
         headers = {"User-Agent": self.cfg.user_agent, "Accept-Language": self.cfg.language}
         if self._client is None and self._transport is None:
             from .transport import build_transport
             self._transport = build_transport(self.cfg, names=html_routes(self.cfg))
+            self._owns_transport = True
         if self._client is not None:
             resp = await self._client.get(url, headers=headers)
             status, text = resp.status_code, resp.text
