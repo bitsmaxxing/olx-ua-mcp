@@ -20,7 +20,7 @@ from olxscraper.backends.base import BlockedError, OlxError
 from olxscraper.backends.transport import ChainedTransport, HttpResult, TransportFailure
 from olxscraper.config import Config
 from olxscraper.models import AdSummary, SearchFilters
-from olxscraper.service import OlxService
+from olxscraper.service import OlxService, RestBudgetExhausted
 
 
 class CountRoute:
@@ -235,7 +235,7 @@ async def test_slow_rest_still_leaves_budget_for_html_fallback():
     reserved slice of call_deadline_s and actually run — not be killed by the outer cap.
 
     rest_phase (0.3) < call_deadline (2.0) -> a hang in REST becomes the fallback trigger
-    (BlockedError) at 0.3s, and the fallback completes in the reserved 1.7s."""
+    (RestBudgetExhausted) at 0.3s, and the fallback completes in the reserved 1.7s."""
     cfg = Config(call_deadline_s=2.0, rest_phase_s=0.3, rate_interval_s=0.0)
     svc = OlxService(cfg, db_path=":memory:")
 
@@ -261,6 +261,90 @@ async def test_slow_rest_still_leaves_budget_for_html_fallback():
     assert len(ads) == 1
     # it returned via the fallback, so the outer call_deadline (2.0s) was never reached
     assert dt < cfg.call_deadline_s
+
+
+# --------------------------------------------------------------------------- #
+# a budget exhaustion must never masquerade as an OLX block
+# --------------------------------------------------------------------------- #
+
+def test_rest_budget_exhausted_is_not_a_block():
+    assert issubclass(RestBudgetExhausted, OlxError)
+    assert not issubclass(RestBudgetExhausted, BlockedError)
+    assert not isinstance(RestBudgetExhausted("x"), BlockedError)
+
+
+async def test_slow_rest_empty_html_does_not_lie_about_blocking():
+    """REST times out -> HTML fallback runs -> fallback is also empty. The final error must
+    state the real cause (a timeout/budget), and must NOT claim HTTP 403 / 'blocked' /
+    'back off minutes' — that false diagnosis is exactly what this ticket exists to kill."""
+    cfg = Config(call_deadline_s=2.0, rest_phase_s=0.3, rate_interval_s=0.0)
+    svc = OlxService(cfg, db_path=":memory:")
+
+    async def hang_rest(*args, **kwargs):
+        await asyncio.sleep(30.0)
+
+    svc.rest.search = hang_rest
+
+    async def empty_html(filters, n):
+        return []
+
+    svc.html.search = empty_html
+    try:
+        with pytest.raises(OlxError) as ei:
+            await svc.search(SearchFilters(query="x"), 5)
+    finally:
+        await svc.aclose()
+    msg = str(ei.value)
+    low = msg.lower()
+    assert "403" not in msg
+    assert "blocked" not in low
+    assert "minutes" not in low
+    assert "budget" in low or "timeout" in low  # honest about the cause
+
+
+async def test_real_block_is_still_described_as_a_refusal():
+    """The opposite branch, kept honest too: a genuine BlockedError (429) whose fallback is
+    empty still says OLX refused — we did not lose the accurate block wording."""
+    svc = OlxService(Config(rate_interval_s=0.0), db_path=":memory:")
+    svc.retry.base_delay_s = 0.0
+
+    async def blocked(*args, **kwargs):
+        raise BlockedError("HTTP 429 from https://www.olx.ua/api/v1/offers", status=429)
+
+    svc.rest.search = blocked
+
+    async def empty_html(filters, n):
+        return []
+
+    svc.html.search = empty_html
+    try:
+        with pytest.raises(OlxError) as ei:
+            await svc.search(SearchFilters(query="x"), 5)
+    finally:
+        await svc.aclose()
+    assert "refused" in str(ei.value).lower()
+    assert "429" in str(ei.value)
+
+
+async def test_check_watch_budget_exhaustion_is_not_a_block():
+    """check_watch has no HTML fallback, so a slow REST surfaces as RestBudgetExhausted — an
+    OlxError (cli exit 3 / MCP ToolError), never a BlockedError. This is the §7.3 fix."""
+    cfg = Config(call_deadline_s=2.0, rest_phase_s=0.3, rate_interval_s=0.0)
+    svc = OlxService(cfg, db_path=":memory:")
+
+    async def hang_rest(*args, **kwargs):
+        await asyncio.sleep(30.0)
+
+    svc.rest.search = hang_rest
+    try:
+        await svc.add_watch("w", SearchFilters(query="x"), 5)
+        with pytest.raises(OlxError) as ei:
+            await svc.check_watch("w")
+    finally:
+        await svc.aclose()
+    assert isinstance(ei.value, RestBudgetExhausted)
+    assert not isinstance(ei.value, BlockedError)
+    assert "budget" in str(ei.value).lower()
 
 
 # --------------------------------------------------------------------------- #

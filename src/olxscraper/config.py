@@ -45,7 +45,11 @@ class Config:
     #     median ~7.9 s), so it needs its own, larger hop budget.
     #   chain_deadline_s — one walk through the whole chain (curl,httpx,jina) = 5+5+12 so
     #     no route starves on the first pass.
-    #   rest_phase_s — absolute budget for BOTH REST attempts + their backoff together.
+    #   rest_phase_s — absolute budget for BOTH REST attempts + their backoff together. NOTE:
+    #     rest_phase_s(30) < 2*chain_deadline_s(44), so under *sustained* slowness the 2nd
+    #     attempt is truncated and we hand off to the HTML fallback on purpose — do NOT "fix"
+    #     this by raising rest_phase_s: that would starve the fallback (see the reserve test).
+    #     Real OLX failures are fast, so both attempts normally complete well inside the budget.
     #   call_deadline_s — the ENTIRE logical call; the number MCP sees, kept under ~60s.
     #     45 - rest_phase(30) = 15 s is guaranteed to the HTML fallback.
     transport_hop_timeout_s: float = 5.0

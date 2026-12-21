@@ -27,6 +27,31 @@ def _is_transient(exc: Exception) -> bool:
     return exc.status == 429
 
 
+class RestBudgetExhausted(OlxError):
+    """The REST phase (both attempts + their backoff) ran out of its ``rest_phase_s`` budget
+    before OLX returned a usable response. Deliberately NOT a ``BlockedError``: it is a
+    timeout/slowness, and reusing "blocked" as a control channel produced false diagnostics
+    (e.g. the search fallback claiming "HTTP 403, back off minutes" when the cause was a
+    timeout). It is an ``OlxError``, so cli.py (exit 3) and MCP (ToolError) still handle it."""
+
+
+def _fallback_failed_message(exc: Exception, rest_phase_s: float) -> str:
+    """Final message when BOTH REST and the HTML fallback failed. The wording must match the
+    real cause: ``BlockedError`` -> refusal; ``RestBudgetExhausted`` -> timeout, never '403'
+    and never 'blocked'/'back off minutes'."""
+    if isinstance(exc, BlockedError):
+        status = exc.status if exc.status is not None else "an unreported"
+        return (
+            f"OLX refused the API (HTTP {status}, likely a temporary rate-limit) and the HTML "
+            "fallback found no cards. Back off and retry later (minutes, not seconds)."
+        )
+    return (
+        f"OLX did not answer the API within the {rest_phase_s:g}s REST time budget and the HTML "
+        "fallback found no cards. This is a timeout/slowness, not a refusal: retry shortly, "
+        "not after a long backoff."
+    )
+
+
 class OlxService:
     def __init__(self, cfg: Config | None = None, *, http_client=None,
                  db_path: str | Path | None = None):
@@ -115,21 +140,23 @@ class OlxService:
         asserted in tests/test_budgets.py). The budget is ``min(rest_phase_s, call_deadline_s)``
         — never more than the call allows.
 
-        On expiry we raise ``BlockedError`` *only when a reserve exists* (rest_phase_s <
-        call_deadline_s): not because OLX blocked us, but because that is the one condition
-        every caller routes to its HTML fallback ("REST could not serve this now"). With no
-        reserve (call_deadline_s <= rest_phase_s) the phase IS the whole call, so we re-raise
-        the timeout and let ``_within_deadline`` produce the plain ``OlxError`` a hung call
-        deserves. Caught via ``asyncio`` so it is identical on 3.10 and 3.11+ (TimeoutError
-        is an OSError subclass there); ``CancelledError`` is never caught."""
+        On expiry we raise ``RestBudgetExhausted`` *only when a reserve exists* (rest_phase_s
+        < call_deadline_s): the REST phase could not deliver, and callers that have an HTML
+        path treat it as a fallback trigger. It is NOT a ``BlockedError`` — the cause is a
+        timeout, not a refusal, and the message stays neutral (no promise of a fallback,
+        because not every caller has one). With no reserve (call_deadline_s <= rest_phase_s)
+        the phase IS the whole call, so we re-raise the timeout and let ``_within_deadline``
+        produce the plain ``OlxError`` a hung call deserves. Caught via ``asyncio`` so it is
+        identical on 3.10 and 3.11+ (TimeoutError is an OSError subclass there);
+        ``CancelledError`` is never caught."""
         budget = min(self.cfg.rest_phase_s, self.cfg.call_deadline_s)
         try:
             return await asyncio.wait_for(self.retry.run(fn, *args), budget)
         except asyncio.TimeoutError as exc:
             if self.cfg.rest_phase_s < self.cfg.call_deadline_s:
-                raise BlockedError(
-                    f"{what}: REST exceeded its {budget:g}s phase budget; trying the HTML fallback.",
-                    status=0,
+                raise RestBudgetExhausted(
+                    f"{what}: REST phase budget (rest_phase_s={self.cfg.rest_phase_s:g}s) "
+                    "exhausted before a usable response from OLX."
                 ) from exc
             raise  # no fallback reserve: surface as the outer call-deadline OlxError
 
@@ -154,13 +181,12 @@ class OlxService:
         try:
             ads: list[AdSummary] = await self._rest_phase("search", self.rest.search, filters, n)
             self.store.upsert_ads([a for a in ads if isinstance(a, AdFull)])
-        except BlockedError:
+        except (BlockedError, RestBudgetExhausted) as exc:
             ads = await self.html.search(filters, n)
             if not ads:
                 raise OlxError(
-                    "OLX blocked the API (HTTP 403, likely temporary rate-limit) and the HTML "
-                    "fallback found no cards. Back off and retry later (minutes, not seconds)."
-                )
+                    _fallback_failed_message(exc, self.cfg.rest_phase_s)
+                ) from exc
         if use_cache:
             self._cache.set(key, ads)
         return ads
@@ -181,7 +207,9 @@ class OlxService:
                 return await self._rest_phase("ad", self.rest.get_ad, ad_id)
             except NotFoundError:
                 raise
-            except BlockedError:
+            except (BlockedError, RestBudgetExhausted):
+                # URL input has an HTML path; numeric id does not, so the neutral
+                # RestBudgetExhausted / real BlockedError surfaces unchanged (both OlxError).
                 if s.startswith("http"):
                     return await self.html.get_ad_by_url(s)
                 raise
