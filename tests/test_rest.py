@@ -2,7 +2,7 @@ import httpx
 import pytest
 from conftest import FakeClock, load, make_client, make_sleep
 
-from olxscraper.backends.base import BlockedError, NotFoundError
+from olxscraper.backends.base import BlockedError, NotFoundError, OlxError
 from olxscraper.backends.rest import RestClient
 from olxscraper.config import Config
 from olxscraper.models import SearchFilters
@@ -114,3 +114,21 @@ async def test_retry_recovers_after_blocked():
                             sleep=make_sleep(clock))
         ads = await rt.run(rc.search, SearchFilters(category_id=6), 5)
     assert len(ads) == 5 and state["n"] == 2
+
+
+@pytest.mark.asyncio
+async def test_injected_client_redirect_loop_raises_olxerror_not_raw_httpx():
+    """An injected httpx client that 302s to itself makes follow_redirects raise
+    TooManyRedirects (MRO RequestError -> HTTPError, NOT TransportError). RestClient's
+    client branch must keep it inside OlxError so cli.py / mcp_server catch it, rather
+    than surfacing a raw httpx traceback."""
+    def loop(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"location": str(request.url)})
+    client = httpx.AsyncClient(transport=httpx.MockTransport(loop), follow_redirects=True)
+    try:
+        rc = RestClient(Config(), client=client)
+        with pytest.raises(OlxError) as ei:
+            await rc.search(SearchFilters(query="x"), 5)
+    finally:
+        await client.aclose()
+    assert "transport error" in str(ei.value)  # our mapped message, not a bare httpx repr

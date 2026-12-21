@@ -126,8 +126,9 @@ Routes are tried in order:
 | `httpx` (default, second) | the plain client — right choice on a residential IP, and the route that keeps working when no curl binary is installed |
 | `jina` (default, last) | retries the same URL through the `r.jina.ai` reader proxy, which fetches from its own IP. Last on purpose: it hands the URL to a third party, and the proxy cannot serve `/api/v1/offers/<id>` |
 
-A route is skipped when it answers 401/403/429/5xx, errors out, or returns a body that
-is not JSON (an interstitial page). `404` is a real answer and is passed straight through.
+A route is skipped when it answers 3xx (a redirect it did not follow), 401/403/429/5xx,
+errors out, or returns a body that is not JSON (an interstitial page). `404` is a real
+answer and is passed straight through.
 When every route fails, the error names each one: `all routes failed: curl: HTTP 403; jina: ...`.
 Each extra hop goes through the rate limiter, so one call never becomes a burst.
 The HTML fallback scrapes with the same chain minus `jina` (the proxy returns markdown,
