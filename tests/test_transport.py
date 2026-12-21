@@ -489,13 +489,35 @@ async def test_httpx_route_reuses_one_client(local_server):
 # --------------------------------------------------------------------------- #
 
 async def test_httpx_aclose_twice_is_safe(local_server):
-    """OlxService and both route chains may each call aclose() on the shared pool;
-    the second (and third) call must be a silent no-op, not a double-close crash."""
+    """OlxService and both route chains may each call aclose() on the shared pool; the
+    second (and third) call must be a silent no-op, not a double-close crash. This must
+    actually exercise the _closed flag, not just the `if self._client is not None` guard
+    (the old form was green even without _closed, because the first aclose already nulled
+    _client). So: count real client.aclose() calls, assert _closed is latched True, and
+    prove the route stays closed afterwards (a later fetch refuses instead of silently
+    minting a brand-new owned pool nobody would ever close)."""
     base, _ = local_server
     route = HttpxTransport(Config())
     await route.fetch(f"{base}/ok")
+    client = route._client
+    assert client is not None
+    closes: list[int] = []
+    real_aclose = client.aclose
+
+    async def spy_aclose():
+        closes.append(1)
+        await real_aclose()
+
+    client.aclose = spy_aclose
     await route.aclose()
-    await route.aclose()
+    assert len(closes) == 1 and route._closed is True and route._client is None
+    await route.aclose()  # idempotent: no second client.aclose, no re-open
+    assert len(closes) == 1
+    assert route._closed is True and route._client is None
+    # the closed state is latched by _closed, not merely by _client being None:
+    with pytest.raises(TransportFailure):
+        await route.fetch(f"{base}/ok")
+    assert route._client is None
 
 
 async def test_httpx_fetch_after_close_raises_and_never_reopens_the_pool(local_server):
