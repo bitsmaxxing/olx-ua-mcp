@@ -143,7 +143,7 @@ async def _run_curl(url: str, headers: dict, cfg) -> HttpResult:
             proc = await asyncio.create_subprocess_exec(
                 *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         except FileNotFoundError as exc:
-            raise TransportFailure(f"curl not found: {cfg.curl_path}") from exc
+            raise TransportFailure(f"curl not found: {cfg.curl_path}", status=0) from exc
         except OSError as exc:  # PermissionError (no +x), fork/exec EAGAIN, ...
             raise TransportFailure(f"curl failed to start: {exc}", status=0) from exc
         out, err = await proc.communicate()
@@ -163,7 +163,12 @@ async def _run_curl(url: str, headers: dict, cfg) -> HttpResult:
             raise TransportFailure(f"curl failed: {detail or 'no response'}", status=0)
         return HttpResult(status, text, via="curl")
     finally:
-        tmp.cleanup()
+        try:
+            tmp.cleanup()
+        except OSError:
+            # cleanup() itself can raise OSError (e.g. permissions on the dir contents);
+            # a failure to delete a throwaway directory must not mask the route error above.
+            pass
 
 
 class CurlTransport:

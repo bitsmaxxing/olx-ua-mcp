@@ -1,5 +1,6 @@
 import json
 import shutil
+import tempfile
 
 import pytest
 from conftest import load
@@ -364,6 +365,7 @@ async def test_curl_route_reports_a_missing_binary_as_a_route_failure(local_serv
     with pytest.raises(TransportFailure) as ei:
         await t.fetch(f"{base}/ok")
     assert "not found" in str(ei.value)
+    assert ei.value.status == 0  # same sentinel as every other route fault (rest.py -> OlxError)
 
 
 async def test_curl_route_permission_error_is_a_route_failure(tmp_path):
@@ -377,7 +379,7 @@ async def test_curl_route_permission_error_is_a_route_failure(tmp_path):
     with pytest.raises(TransportFailure) as ei:
         await t.fetch("https://www.olx.ua/api/v1/offers")
     assert ei.value.status == 0  # network-level failure -> rest.py maps to OlxError, not Blocked
-    assert not isinstance(ei.value, PermissionError)
+    assert "Errno 13" in str(ei.value)  # the real EACCES diagnosis survives in the message
 
 
 async def test_curl_permission_error_does_not_break_the_chain(tmp_path):
@@ -392,6 +394,64 @@ async def test_curl_permission_error_does_not_break_the_chain(tmp_path):
     res = await chain.fetch("https://www.olx.ua/api/v1/offers")
     assert second.calls  # the chain got past the broken curl route
     assert res.via == "httpx" and res.status_code == 200
+
+
+async def test_curl_tempdir_failure_is_a_route_failure(monkeypatch):
+    """TemporaryDirectory() itself raising OSError (read-only / vanished $TMPDIR) must
+    become TransportFailure(status=0), not a raw OSError escaping the chain."""
+    def boom(*args, **kwargs):
+        raise OSError(30, "Read-only file system")
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", boom)
+    t = CurlTransport(Config())
+    with pytest.raises(TransportFailure) as ei:
+        await t.fetch("https://www.olx.ua/api/v1/offers")
+    assert ei.value.status == 0
+    assert "cannot create temp dir" in str(ei.value)
+
+
+async def test_curl_tempdir_failure_does_not_break_the_chain(monkeypatch):
+    """A temp-dir fault must let ChainedTransport degrade to the next hop."""
+    def boom(*args, **kwargs):
+        raise OSError(30, "Read-only file system")
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", boom)
+    bad = CurlTransport(Config())
+    second = FakeRoute("httpx", HttpResult(200, '{"data": []}', via="httpx"))
+    chain = ChainedTransport([bad, second])
+    res = await chain.fetch("https://www.olx.ua/api/v1/offers")
+    assert second.calls and res.via == "httpx" and res.status_code == 200
+
+
+@pytest.mark.skipif(shutil.which("curl") is None, reason="needs a system curl")
+async def test_curl_body_read_failure_is_a_route_failure(local_server, monkeypatch):
+    """curl runs and writes the body, but reading it raises OSError -> the route must
+    report TransportFailure(status=0), not surface a raw OSError."""
+    from olxscraper.backends import transport as transport_mod
+
+    def boom(path):
+        raise OSError(5, "I/O error")  # e.g. the body inode vanished between write and read
+    monkeypatch.setattr(transport_mod, "_read_text", boom)
+    base, _ = local_server
+    t = CurlTransport(Config())
+    with pytest.raises(TransportFailure) as ei:
+        await t.fetch(f"{base}/ok")
+    assert ei.value.status == 0
+    assert "cannot read body" in str(ei.value)
+
+
+@pytest.mark.skipif(shutil.which("curl") is None, reason="needs a system curl")
+async def test_curl_body_read_failure_does_not_break_the_chain(local_server, monkeypatch):
+    """A body-read fault must let ChainedTransport degrade to the next hop."""
+    from olxscraper.backends import transport as transport_mod
+
+    def boom(path):
+        raise OSError(5, "I/O error")
+    monkeypatch.setattr(transport_mod, "_read_text", boom)
+    base, _ = local_server
+    bad = CurlTransport(Config())
+    second = FakeRoute("httpx", HttpResult(200, '{"data": []}', via="httpx"))
+    chain = ChainedTransport([bad, second])
+    res = await chain.fetch(f"{base}/ok")
+    assert second.calls and res.via == "httpx" and res.status_code == 200
 
 
 async def test_html_chain_survives_a_host_without_curl(local_server):

@@ -36,7 +36,11 @@ class RestClient:
         if self._client is not None:
             try:
                 resp = await self._client.get(url, params=params, headers=self.cfg.headers)
-            except httpx.TransportError as exc:
+            except (httpx.HTTPError, httpx.InvalidURL) as exc:
+                # httpx.HTTPError covers every request/transport error (incl.
+                # TooManyRedirects from a redirect loop); InvalidURL is a plain Exception.
+                # Catching only TransportError let these escape past OlxError into a raw
+                # traceback that cli.py / mcp_server never catch — same fix as HttpxTransport.
                 raise OlxError(f"transport error: {exc}") from exc
             status_code, text = resp.status_code, resp.text
         else:
