@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import json
 import os
 import shutil
@@ -103,11 +104,24 @@ def test_curl_argv_forwards_api_headers_and_an_opt_in_ua():
 
 
 def test_curl_argv_bounds_the_wait():
-    args = _curl_args("https://x/y", {}, Config(timeout_s=5), "/tmp/b")
+    # T-A3: --max-time is the whole hop budget (transport_hop_timeout_s); --connect-timeout
+    # is capped so a stalled TCP handshake cannot eat the whole budget (min(5.0, hop));
+    # --max-redirs replaces curl's implicit follow-everything behaviour.
+    args = _curl_args("https://x/y", {}, Config(transport_hop_timeout_s=5), "/tmp/b")
     assert args[args.index("--max-time") + 1] == "5"
-    assert args[args.index("--connect-timeout") + 1] == "5"
-    args = _curl_args("https://x/y", {}, Config(timeout_s=45), "/tmp/b")
-    assert args[args.index("--connect-timeout") + 1] == "10"
+    assert args[args.index("--connect-timeout") + 1] == "5"  # below the 5s cap
+    args = _curl_args("https://x/y", {}, Config(transport_hop_timeout_s=8), "/tmp/b")
+    assert args[args.index("--max-time") + 1] == "8"
+    assert args[args.index("--connect-timeout") + 1] == "5"  # capped at 5s, hop is 8s
+
+
+def test_curl_argv_caps_redirects():
+    # inherited httpx/curl default lets a redirect chain cost up to 21 requests per hop;
+    # cfg.max_redirects must reach curl as --max-redirs (default 3).
+    args = _curl_args("https://x/y", {}, Config(), "/tmp/b")
+    assert args[args.index("--max-redirs") + 1] == "3"
+    args = _curl_args("https://x/y", {}, Config(max_redirects=1), "/tmp/b")
+    assert args[args.index("--max-redirs") + 1] == "1"
 
 
 # --------------------------------------------------------------------------- #
@@ -476,13 +490,35 @@ async def test_httpx_route_reuses_one_client(local_server):
 # --------------------------------------------------------------------------- #
 
 async def test_httpx_aclose_twice_is_safe(local_server):
-    """OlxService and both route chains may each call aclose() on the shared pool;
-    the second (and third) call must be a silent no-op, not a double-close crash."""
+    """OlxService and both route chains may each call aclose() on the shared pool; the
+    second (and third) call must be a silent no-op, not a double-close crash. This must
+    actually exercise the _closed flag, not just the `if self._client is not None` guard
+    (the old form was green even without _closed, because the first aclose already nulled
+    _client). So: count real client.aclose() calls, assert _closed is latched True, and
+    prove the route stays closed afterwards (a later fetch refuses instead of silently
+    minting a brand-new owned pool nobody would ever close)."""
     base, _ = local_server
     route = HttpxTransport(Config())
     await route.fetch(f"{base}/ok")
+    client = route._client
+    assert client is not None
+    closes: list[int] = []
+    real_aclose = client.aclose
+
+    async def spy_aclose():
+        closes.append(1)
+        await real_aclose()
+
+    client.aclose = spy_aclose
     await route.aclose()
-    await route.aclose()
+    assert len(closes) == 1 and route._closed is True and route._client is None
+    await route.aclose()  # idempotent: no second client.aclose, no re-open
+    assert len(closes) == 1
+    assert route._closed is True and route._client is None
+    # the closed state is latched by _closed, not merely by _client being None:
+    with pytest.raises(TransportFailure):
+        await route.fetch(f"{base}/ok")
+    assert route._client is None
 
 
 async def test_httpx_fetch_after_close_raises_and_never_reopens_the_pool(local_server):
@@ -513,6 +549,7 @@ async def test_chain_degrades_past_a_closed_httpx_route(local_server):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="checks /proc")
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
 async def test_cancelled_curl_request_kills_the_subprocess(tmp_path):
     """A long-lived MCP server spawns one curl per request. If the request task is
     cancelled, the old code left the child alive until its --max-time expired.
@@ -537,6 +574,21 @@ async def test_cancelled_curl_request_kills_the_subprocess(tmp_path):
     while os.path.exists(f"/proc/{pid}"):
         if time.monotonic() > deadline:
             pytest.fail(f"cancelled curl (pid {pid}) is still alive")
+        await asyncio.sleep(0.02)
+
+    # The child is dead (its /proc entry is gone = asyncio's child watcher already reaped
+    # it), but the SIGKILLed curl's subprocess transport is closed by that same watcher a
+    # beat later. Yield to the loop so the transport is closed *inside* this test, before its
+    # __del__ could emit a ResourceWarning under an unrelated test. (We deliberately do not
+    # await proc.wait() inside _run_curl — it would swallow the re-raised CancelledError.)
+    for _ in range(5):
+        await asyncio.sleep(0.02)
+    # Drop our last reference to the finished task and collect now, so the orphaned curl
+    # transport's __del__ runs inside THIS test (where the filterwarnings mark applies),
+    # not later under an unrelated test.
+    del task
+    gc.collect()
+    for _ in range(5):
         await asyncio.sleep(0.02)
 
 
@@ -599,3 +651,143 @@ async def test_html_backend_closes_its_own_lazy_transport_not_the_injected_one(m
     assert hb2._transport is lazy
     await hb2.aclose()
     assert lazy.closed == 1
+
+
+# --------------------------------------------------------------------------- #
+# budgets: per-hop timeouts, redirect cap, chain deadline (T-A3)
+# --------------------------------------------------------------------------- #
+
+async def test_jina_route_runs_with_its_own_hop_timeout():
+    """r.jina.ai is an external reader proxy (median latency ~8s), so it must not share
+    the fast curl/httpx hop budget. JinaTransport re-derives the curl config with
+    transport_hop_timeout_s := jina_hop_timeout_s and forwards the whole Config intact."""
+    seen: list[dict] = []
+
+    async def runner(url, headers, cfg):
+        seen.append({"hop": cfg.transport_hop_timeout_s, "jina": cfg.jina_hop_timeout_s,
+                     "chain": cfg.transport_chain, "headers": headers})
+        return HttpResult(200, "Markdown Content:\n{}", via="curl")
+
+    cfg = Config(transport_hop_timeout_s=8.0, jina_hop_timeout_s=18.0)
+    res = await JinaTransport(cfg, runner=runner).fetch(
+        "https://www.olx.ua/api/v1/offers", None, {}, expect_json=True)
+    assert res.status_code == 200
+    assert seen[0]["hop"] == 18.0  # jina sees the jina budget, not the fast one
+    # dataclasses.replace on a frozen Config must keep everything else identical
+    assert seen[0]["chain"] == cfg.transport_chain
+    assert seen[0]["headers"] == cfg.headers
+
+
+async def test_httpx_route_caps_redirect_hops(local_server):
+    """/loop 302s to itself. With max_redirects the route gives up after that many hops
+    instead of httpx's inherited default of 20 (up to 21 requests on ONE logical hop)."""
+    base, seen = local_server
+    route = HttpxTransport(Config(max_redirects=2))
+    try:
+        with pytest.raises(TransportFailure):  # TooManyRedirects -> route failure (status=0)
+            await route.fetch(f"{base}/loop")
+    finally:
+        await route.aclose()
+    # 1 initial request + at most max_redirects follow-ups -> NOT ~21
+    assert 2 <= len(seen) <= 3
+
+
+class SlowRoute:
+    """A route that stalls. Records that its fetch was cancelled, so tests can prove
+    wait_for tears it down (and, for curl, that the child dies) instead of waiting it out."""
+
+    def __init__(self, name="slow", delay=30.0):
+        self.name = name
+        self.delay = delay
+        self.cancelled = False
+        self.calls = 0
+
+    async def fetch(self, url, params=None, headers=None, *, expect_json=False):
+        self.calls += 1
+        try:
+            await asyncio.sleep(self.delay)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        return HttpResult(200, '{"data": []}')
+
+
+async def test_chain_deadline_trips_on_a_stalled_route():
+    """A slow route used to hold the whole chain open; now chain_deadline_s caps one pass
+    through the routes and surfaces TransportFailure('... deadline ...'), returning well
+    before the route itself would have finished."""
+    slow = SlowRoute("curl", delay=30.0)
+    chain = ChainedTransport([slow], cfg=Config(chain_deadline_s=0.3))
+    t0 = time.monotonic()
+    with pytest.raises(TransportFailure) as ei:
+        await chain.fetch("https://www.olx.ua/api/v1/offers")
+    dt = time.monotonic() - t0
+    assert "deadline" in str(ei.value) and "0.3" in str(ei.value)
+    assert dt < 0.3 + 1.5  # returns on the deadline, not after the 30s stall
+    assert slow.cancelled  # the stalled route was cancelled, not left running
+
+
+async def test_chain_deadline_reports_no_known_status_as_zero():
+    """Nothing had answered yet when the deadline hit -> status=0, rest.py maps that to
+    OlxError (not BlockedError), so the chain still degrades instead of falsely claiming
+    OLX refused us."""
+    slow = SlowRoute("curl", delay=30.0)
+    chain = ChainedTransport([slow], cfg=Config(chain_deadline_s=0.3))
+    with pytest.raises(TransportFailure) as ei:
+        await chain.fetch("https://www.olx.ua/api/v1/offers")
+    assert ei.value.status == 0
+
+
+async def test_chain_deadline_keeps_last_known_status():
+    """If curl was refused (429) and only the next hop stalls, the deadline failure must
+    still carry the 429 so RetryTransport / the HTML fallback keep working off it."""
+    chain = ChainedTransport([FakeRoute("curl", HttpResult(429, "")),
+                              SlowRoute("httpx", delay=30.0)],
+                             cfg=Config(chain_deadline_s=0.3))
+    with pytest.raises(TransportFailure) as ei:
+        await chain.fetch("https://www.olx.ua/api/v1/offers")
+    assert ei.value.status == 429
+    assert "429" in str(ei.value)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="checks /proc")
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+async def test_cancelled_chain_request_kills_the_curl_child(tmp_path):
+    """T-A2 killed a cancelled curl when fetched directly; the chain now wraps every pass
+    in asyncio.wait_for. A cancellation of the whole chain.fetch must still reach the curl
+    route's BaseException handler (child killed) and surface as CancelledError — the
+    wait_for wrapper must not turn a cancellation into a TimeoutError/TransportFailure."""
+    pidfile = tmp_path / "pid"
+    shim = tmp_path / "curl"  # stands in for curl: announces its pid, then sleeps
+    shim.write_text(f"#!/bin/sh\necho $$ > {pidfile}\nsleep 3\n")
+    shim.chmod(0o755)
+    chain = ChainedTransport([CurlTransport(Config(curl_path=str(shim)))],
+                             cfg=Config(chain_deadline_s=30.0))  # generous: not a timeout
+    task = asyncio.create_task(chain.fetch("https://www.olx.ua/api/v1/offers"))
+    while not pidfile.exists() and not task.done():
+        await asyncio.sleep(0.02)
+    assert pidfile.exists(), "shim never started"
+    pid = int(pidfile.read_text().strip())
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):  # cancellation must stay a cancellation
+        await task
+    deadline = time.monotonic() + 2.0
+    while os.path.exists(f"/proc/{pid}"):
+        if time.monotonic() > deadline:
+            pytest.fail(f"cancelled curl (pid {pid}) is still alive")
+        await asyncio.sleep(0.02)
+
+    # The child is dead (its /proc entry is gone = asyncio's child watcher already reaped
+    # it), but the SIGKILLed curl's subprocess transport is closed by that same watcher a
+    # beat later. Yield to the loop so the transport is closed *inside* this test, before its
+    # __del__ could emit a ResourceWarning under an unrelated test. (We deliberately do not
+    # await proc.wait() inside _run_curl — it would swallow the re-raised CancelledError.)
+    for _ in range(5):
+        await asyncio.sleep(0.02)
+    # Drop our last reference to the finished task and collect now, so the orphaned curl
+    # transport's __del__ runs inside THIS test (where the filterwarnings mark applies),
+    # not later under an unrelated test.
+    del task
+    gc.collect()
+    for _ in range(5):
+        await asyncio.sleep(0.02)

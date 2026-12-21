@@ -26,9 +26,12 @@ async def _run(args) -> int:
     try:
         return await _dispatch(svc, args)
     finally:
-        # closes the shared httpx pool + sqlite on success, on OlxError (exit 3)
-        # and on Ctrl+C (exit 130) alike — without it an unclosed keep-alive pool
-        # ResourceWarnings at gc and pollutes stderr next to --json output.
+        # Closes the shared httpx pool + sqlite on success, on OlxError (exit 3) and on
+        # Ctrl+C (exit 130) alike. In practice the ResourceWarning this gate catches is the
+        # leaked *sqlite* connection (an unclosed keep-alive httpx pool is exercised by the
+        # service lifecycle tests in tests/test_service.py, not by the CLI); without this
+        # finally, a closed-by-gc sqlite connection prints a ResourceWarning to stderr next
+        # to --json output.
         await svc.aclose()
 
 
