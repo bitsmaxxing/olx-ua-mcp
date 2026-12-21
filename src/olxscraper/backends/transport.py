@@ -374,7 +374,7 @@ class ChainedTransport:
         self._before_route = before_route
         # cfg is only needed for chain_deadline_s. OlxService/build_transport pass their
         # own; a chain built without one (a handful of unit tests) falls back to the
-        # Config default of 18s, which is generous for the in-memory stubs they drive.
+        # Config default of 22s, which is generous for the in-memory stubs they drive.
         self.cfg = cfg if cfg is not None else Config()
 
     async def _next_hop(self) -> None:
