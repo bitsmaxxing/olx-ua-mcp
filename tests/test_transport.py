@@ -220,6 +220,21 @@ async def test_chain_reports_3xx_status_in_aggregate_failure():
     assert "httpx: HTTP 301" in str(ei.value)
 
 
+async def test_chain_failure_text_survives_a_nameless_route():
+    """T-A4 §5: _walk must use getattr(link, "name", "?") like route_names does, so a route
+    object without a .name still degrades cleanly. Without the getattr, the aggregate-failure
+    text (`link.name`) raises AttributeError, escaping ChainedTransport as a crash instead of
+    a TransportFailure the caller can map."""
+    class _Nameless:
+        async def fetch(self, url, params=None, headers=None, *, expect_json=False):
+            raise TransportFailure("boom", status=0)
+
+    chain = ChainedTransport([_Nameless()])
+    with pytest.raises(TransportFailure) as ei:
+        await chain.fetch("https://www.olx.ua/api/v1/offers", None, {})
+    assert "?: boom" in str(ei.value)  # the "?" placeholder, not an AttributeError on .name
+
+
 # --------------------------------------------------------------------------- #
 # wiring: config -> service -> rest/html
 # --------------------------------------------------------------------------- #
