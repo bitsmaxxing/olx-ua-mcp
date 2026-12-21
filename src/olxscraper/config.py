@@ -17,7 +17,7 @@ class Config:
     base_url: str = "https://www.olx.ua"
     offers_path: str = "/api/v1/offers"
     # Internal mobile API version header; OLX may bump it. Override via env OLX_API_VERSION.
-    api_version: str = "v1.21"
+    api_version: str = field(default_factory=lambda: os.environ.get("OLX_API_VERSION", "v1.21"))
     sitecode: str = "olxua"
     language: str = "uk"
     user_agent: str = (
