@@ -207,10 +207,9 @@ async def test_search_after_close_never_touches_the_network():
 # P2: aclose() must never leak the sqlite connection (T-A3 addendum)
 # --------------------------------------------------------------------------- #
 
-async def test_aclose_still_closes_the_store_when_a_route_close_raises(monkeypatch):
-    """_closed=True is set before the close steps; if an early step (a route) raises, the
-    old code skipped store.close() entirely and a second aclose() early-returned — leaking
-    the SQLite connection for the whole process. store.close() must run in a finally."""
+async def _svc_with_exploding_route_close(monkeypatch):
+    """Build a service whose first aclose() step (http_route) raises, so we exercise the
+    'early step failed' branch of the try/finally in aclose()."""
     svc = OlxService(Config(), db_path=":memory:")
 
     async def boom():
@@ -219,7 +218,30 @@ async def test_aclose_still_closes_the_store_when_a_route_close_raises(monkeypat
     monkeypatch.setattr(svc.http_route, "aclose", boom)
     with pytest.raises(RuntimeError):
         await svc.aclose()
-    # store.close() still ran (finally), and further use is a clean OlxError, not a crash
-    with pytest.raises(OlxError):
+    return svc
+
+
+async def test_aclose_closes_the_store_even_when_a_route_close_raises(monkeypatch):
+    """P2 ONLY: after a partial aclose() the SQLite connection must be *genuinely closed*.
+    Asserted directly on the connection (svc.store.db.execute), bypassing _ensure_open, so
+    this cannot be satisfied by the P1 guard. The old code set _closed=True before the
+    close steps and skipped store.close() when a step raised — leaking the connection while
+    a second aclose() early-returned. A mutation that drops store.close() from the finally
+    must turn THIS test red."""
+    import sqlite3
+    svc = await _svc_with_exploding_route_close(monkeypatch)
+    # the connection itself refuses -> raw ProgrammingError, NOT OlxError: this measures
+    # store.close() having run, independent of _ensure_open().
+    with pytest.raises(sqlite3.ProgrammingError):
+        svc.store.db.execute("select 1")
+    await svc.aclose()  # idempotent: second close does not raise again
+
+
+async def test_partial_aclose_keeps_public_calls_in_the_taxonomy(monkeypatch):
+    """P1 role, kept DISTINCT from the P2 connection check: after the same partial aclose()
+    a public entry point surfaces OlxError (cli exit 3 / MCP ToolError), not raw sqlite."""
+    import sqlite3
+    svc = await _svc_with_exploding_route_close(monkeypatch)
+    with pytest.raises(OlxError) as ei:
         svc.list_watches()
-    await svc.aclose()  # idempotent: no re-raise on the second close
+    assert not isinstance(ei.value, sqlite3.ProgrammingError)

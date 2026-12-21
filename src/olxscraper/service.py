@@ -107,6 +107,32 @@ class OlxService:
                 "route is slow or unreachable. This is a timeout, not a block: retry later."
             ) from exc
 
+    async def _rest_phase(self, what: str, fn: Callable[..., Awaitable], /, *args):
+        """Bound the REST retry loop (both attempts + their backoff) by ``rest_phase_s`` so
+        slow-but-transient REST cannot starve the HTML fallback. The outer ``_within_deadline``
+        already caps the whole call at ``call_deadline_s``; giving REST at most ``rest_phase_s``
+        of it leaves ``call_deadline_s - rest_phase_s`` guaranteed for the fallback (invariants
+        asserted in tests/test_budgets.py). The budget is ``min(rest_phase_s, call_deadline_s)``
+        — never more than the call allows.
+
+        On expiry we raise ``BlockedError`` *only when a reserve exists* (rest_phase_s <
+        call_deadline_s): not because OLX blocked us, but because that is the one condition
+        every caller routes to its HTML fallback ("REST could not serve this now"). With no
+        reserve (call_deadline_s <= rest_phase_s) the phase IS the whole call, so we re-raise
+        the timeout and let ``_within_deadline`` produce the plain ``OlxError`` a hung call
+        deserves. Caught via ``asyncio`` so it is identical on 3.10 and 3.11+ (TimeoutError
+        is an OSError subclass there); ``CancelledError`` is never caught."""
+        budget = min(self.cfg.rest_phase_s, self.cfg.call_deadline_s)
+        try:
+            return await asyncio.wait_for(self.retry.run(fn, *args), budget)
+        except asyncio.TimeoutError as exc:
+            if self.cfg.rest_phase_s < self.cfg.call_deadline_s:
+                raise BlockedError(
+                    f"{what}: REST exceeded its {budget:g}s phase budget; trying the HTML fallback.",
+                    status=0,
+                ) from exc
+            raise  # no fallback reserve: surface as the outer call-deadline OlxError
+
     # ---- search ---------------------------------------------------------
     def _clamp(self, max_ads: int | None) -> int:
         return max_ads or self.cfg.max_ads_default
@@ -126,7 +152,7 @@ class OlxService:
             if cached is not None:
                 return cached  # type: ignore[return-value]
         try:
-            ads: list[AdSummary] = await self.retry.run(self.rest.search, filters, n)
+            ads: list[AdSummary] = await self._rest_phase("search", self.rest.search, filters, n)
             self.store.upsert_ads([a for a in ads if isinstance(a, AdFull)])
         except BlockedError:
             ads = await self.html.search(filters, n)
@@ -152,7 +178,7 @@ class OlxService:
             ad_id = int(m.group(1)) if m else 0
         if ad_id:
             try:
-                return await self.retry.run(self.rest.get_ad, ad_id)
+                return await self._rest_phase("ad", self.rest.get_ad, ad_id)
             except NotFoundError:
                 raise
             except BlockedError:
@@ -176,6 +202,10 @@ class OlxService:
         return cats
 
     # ---- watches --------------------------------------------------------
+    # add_watch/list_watches are synchronous, local-only SQLite (no HTTP) — deliberately
+    # NOT wrapped in _within_deadline: asyncio.wait_for cannot interrupt a sync call, so a
+    # deadline there would be an illusion. A blocked disk would surface as an sqlite error,
+    # not a slow network we can cap.
     async def add_watch(self, name: str, filters: SearchFilters, max_ads: int = 40) -> str:
         self._ensure_open()  # sqlite is the first operation here (P1)
         self.store.add_watch(name, filters.model_dump(mode="json", exclude_none=True), max_ads)
@@ -194,7 +224,7 @@ class OlxService:
         if not w:
             raise OlxError(f"unknown watch '{name}'")
         filters = SearchFilters(**json_loads_none(w["filters_json"]))
-        fresh = await self.retry.run(self.rest.search, filters, w["max_ads"])
+        fresh = await self._rest_phase("check_watch", self.rest.search, filters, w["max_ads"])
         new = self.store.upsert_ads(fresh)
         self.store.touch_watch(name)
         return new

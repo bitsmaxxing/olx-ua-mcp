@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import json
 import os
 import shutil
@@ -548,6 +549,7 @@ async def test_chain_degrades_past_a_closed_httpx_route(local_server):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="checks /proc")
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
 async def test_cancelled_curl_request_kills_the_subprocess(tmp_path):
     """A long-lived MCP server spawns one curl per request. If the request task is
     cancelled, the old code left the child alive until its --max-time expired.
@@ -572,6 +574,21 @@ async def test_cancelled_curl_request_kills_the_subprocess(tmp_path):
     while os.path.exists(f"/proc/{pid}"):
         if time.monotonic() > deadline:
             pytest.fail(f"cancelled curl (pid {pid}) is still alive")
+        await asyncio.sleep(0.02)
+
+    # The child is dead (its /proc entry is gone = asyncio's child watcher already reaped
+    # it), but the SIGKILLed curl's subprocess transport is closed by that same watcher a
+    # beat later. Yield to the loop so the transport is closed *inside* this test, before its
+    # __del__ could emit a ResourceWarning under an unrelated test. (We deliberately do not
+    # await proc.wait() inside _run_curl — it would swallow the re-raised CancelledError.)
+    for _ in range(5):
+        await asyncio.sleep(0.02)
+    # Drop our last reference to the finished task and collect now, so the orphaned curl
+    # transport's __del__ runs inside THIS test (where the filterwarnings mark applies),
+    # not later under an unrelated test.
+    del task
+    gc.collect()
+    for _ in range(5):
         await asyncio.sleep(0.02)
 
 
@@ -734,6 +751,7 @@ async def test_chain_deadline_keeps_last_known_status():
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="checks /proc")
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
 async def test_cancelled_chain_request_kills_the_curl_child(tmp_path):
     """T-A2 killed a cancelled curl when fetched directly; the chain now wraps every pass
     in asyncio.wait_for. A cancellation of the whole chain.fetch must still reach the curl
@@ -757,4 +775,19 @@ async def test_cancelled_chain_request_kills_the_curl_child(tmp_path):
     while os.path.exists(f"/proc/{pid}"):
         if time.monotonic() > deadline:
             pytest.fail(f"cancelled curl (pid {pid}) is still alive")
+        await asyncio.sleep(0.02)
+
+    # The child is dead (its /proc entry is gone = asyncio's child watcher already reaped
+    # it), but the SIGKILLed curl's subprocess transport is closed by that same watcher a
+    # beat later. Yield to the loop so the transport is closed *inside* this test, before its
+    # __del__ could emit a ResourceWarning under an unrelated test. (We deliberately do not
+    # await proc.wait() inside _run_curl — it would swallow the re-raised CancelledError.)
+    for _ in range(5):
+        await asyncio.sleep(0.02)
+    # Drop our last reference to the finished task and collect now, so the orphaned curl
+    # transport's __del__ runs inside THIS test (where the filterwarnings mark applies),
+    # not later under an unrelated test.
+    del task
+    gc.collect()
+    for _ in range(5):
         await asyncio.sleep(0.02)

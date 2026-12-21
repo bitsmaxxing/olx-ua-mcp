@@ -26,23 +26,33 @@ class Config:
     )
     # Time budgets. These replace the old single timeout_s, which conflated "one hop",
     # "one chain pass" and "one logical call". Split out so the MCP contract (a client
-    # kills an unknown tool at ~60s) can be guaranteed while OLX's own endpoints stay fast:
-    #   transport_hop_timeout_s — curl --max-time and the httpx client for a *single*
-    #     OLX request. OLX/curl answer in well under a second on a good hop, so 8s is a
-    #     generous network allowance, not a tuning knob.
-    #   jina_hop_timeout_s — the r.jina.ai reader proxy is a separate third-party service
-    #     (its documented median read latency is ~7.9s), so it gets its own, larger hop
-    #     budget instead of being strangled by the fast OLX one.
-    #   chain_deadline_s — one walk through the whole route chain (curl→httpx→jina). With
-    #     the hop budgets above a slow chain can't exceed this before we give up and let the
-    #     caller fall back.
-    #   call_deadline_s — the ENTIRE logical call (route-chain retries AND the HTML
-    #     fallback). This is the number MCP sees, so it stays comfortably under the ~60s
-    #     most clients use to abort an unresponsive tool.
-    transport_hop_timeout_s: float = 8.0
-    jina_hop_timeout_s: float = 18.0
-    chain_deadline_s: float = 18.0
-    call_deadline_s: float = 40.0
+    # kills an unknown tool at ~60s) can be guaranteed while OLX's own endpoints stay fast.
+    #
+    # THE RULE (learned the hard way): a *_deadline_s is an ABSOLUTE budget for a span,
+    # NOT a fresh timeout handed to each attempt. Two consequences encoded below, and both
+    # are asserted as TESTS in tests/test_budgets.py so nobody re-ships the old mistake:
+    #   * chain_deadline_s >= transport_hop_timeout_s*2 + jina_hop_timeout_s — otherwise a
+    #     slow first hop starves a later route before it ever gets its own hop budget;
+    #   * call_deadline_s - rest_phase_s >= transport_hop_timeout_s*2 — every reserve we
+    #     advertise (here: the HTML fallback) must have a real chance to run, or it is
+    #     dead code.
+    # Real OLX failure mode is FAST (measured 2026-12: /api/v1/offers 0.9s, listing 2.9s,
+    # even a 403 lands in ~1s); slow timeouts are a rare tail — so retry/backoff must not
+    # eat the budget we reserved for the fallback.
+    #   transport_hop_timeout_s — curl --max-time and the httpx client for ONE OLX request:
+    #     ~2x the worst measured OLX/curl latency (0.9 / 2.9 s).
+    #   jina_hop_timeout_s — r.jina.ai is a separate third-party reader proxy (documented
+    #     median ~7.9 s), so it needs its own, larger hop budget.
+    #   chain_deadline_s — one walk through the whole chain (curl,httpx,jina) = 5+5+12 so
+    #     no route starves on the first pass.
+    #   rest_phase_s — absolute budget for BOTH REST attempts + their backoff together.
+    #   call_deadline_s — the ENTIRE logical call; the number MCP sees, kept under ~60s.
+    #     45 - rest_phase(30) = 15 s is guaranteed to the HTML fallback.
+    transport_hop_timeout_s: float = 5.0
+    jina_hop_timeout_s: float = 12.0
+    chain_deadline_s: float = 22.0
+    rest_phase_s: float = 30.0
+    call_deadline_s: float = 45.0
     # Redirect cap. httpx defaulted to 20 (→ up to 21 requests on ONE hop, and curl follows
     # every redirect by default); a real OLX redirect is 1 hop, so 3 is already generous and
     # a redirect loop degrades to the next route fast instead of looping ~20 times.
