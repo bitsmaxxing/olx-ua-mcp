@@ -28,7 +28,17 @@ class RestClient:
         # an explicit transport or falls back to the configured route chain.
         self._client = client
         self._transport = transport
+        # True only for a chain build_transport() created for us inside _get_json:
+        # OlxService owns the transport it injects (and the shared httpx pool inside
+        # it), so aclose() must never close someone else's route.
+        self._owns_transport = False
         self._limiter = limiter
+
+    async def aclose(self) -> None:
+        """Close the route chain this client created for itself, if any. Neither an
+        injected transport nor an injected httpx client belongs to us — leave them."""
+        if self._transport is not None and self._owns_transport:
+            await self._transport.aclose()
 
     async def _get_json(self, url: str, params: dict | None = None) -> dict:
         if self._limiter:
@@ -48,6 +58,7 @@ class RestClient:
             if transport is None:
                 from .transport import build_transport
                 transport = self._transport = build_transport(self.cfg)
+                self._owns_transport = True
             try:
                 res = await transport.fetch(url, params, self.cfg.headers, expect_json=True)
             except TransportFailure as exc:

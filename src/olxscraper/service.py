@@ -47,11 +47,21 @@ class OlxService:
             self.rest = RestClient(self.cfg, client=http_client, limiter=self.limiter)
             self.html = HtmlBackend(self.cfg, client=http_client)
         self._cache = TTLCache(self.cfg.cache_ttl_s)
+        self._closed = False
 
     async def aclose(self) -> None:
-        """Release the httpx pool created for the route chain (if any)."""
+        """Release everything the service owns: the shared httpx pool, the rest/html
+        backends (each closes only transport chains it created itself), and the
+        SQLite connection. Idempotent — a ChainedTransport.aclose() may already have
+        closed the shared route, and CLI/MCP shutdown may call this more than once."""
+        if self._closed:
+            return
+        self._closed = True
         if self.http_route is not None:
             await self.http_route.aclose()
+        await self.rest.aclose()
+        await self.html.aclose()
+        self.store.close()
 
     # ---- search ---------------------------------------------------------
     def _clamp(self, max_ads: int | None) -> int:
