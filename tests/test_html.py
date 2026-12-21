@@ -1,9 +1,46 @@
 import pytest
 
+from olxscraper.backends.base import BlockedError, OlxError
 from olxscraper.backends.html import HtmlBackend, _decode_slug_id
+from olxscraper.backends.transport import TransportFailure
 from olxscraper.config import Config
 
 CATEGORY_COUNT = 16
+
+
+class _RaisingRoute:
+    """Transport double whose fetch always raises a canned TransportFailure, so the tests
+    can drive the exact status the chain reported (timeout=0 vs a real refusal code)."""
+
+    name = "fake"
+
+    def __init__(self, exc):
+        self._exc = exc
+
+    async def fetch(self, url, params=None, headers=None, *, expect_json=False):
+        raise self._exc
+
+
+async def test_html_chain_timeout_is_olxerror_not_blocked():
+    """T-A4 p.1: a timeout/network fault (status 0) on the HTML fallback chain must be a
+    plain OlxError, NOT a BlockedError — the old code called every chain fault "blocked",
+    so ad(<url>)/HTML could lie that OLX refused us when it never did."""
+    hb = HtmlBackend(Config(), transport=_RaisingRoute(TransportFailure(
+        "chain: deadline 22s exceeded: curl: timeout", status=0)))
+    with pytest.raises(OlxError) as ei:
+        await hb._get_html("https://www.olx.ua/d/uk/obyavlenie/x-ID1.html")
+    assert not isinstance(ei.value, BlockedError)
+
+
+async def test_html_chain_refusal_is_blocked_error_with_status():
+    """The opposite branch, mirroring rest.py: a genuine refusal code stays a BlockedError
+    and carries the status, so RetryTransport / the search fallback still read it."""
+    for status in (401, 403, 429):
+        hb = HtmlBackend(Config(), transport=_RaisingRoute(
+            TransportFailure(f"curl: HTTP {status}", status=status)))
+        with pytest.raises(BlockedError) as ei:
+            await hb._get_html("https://www.olx.ua/d/uk/obyavlenie/x-ID1.html")
+        assert ei.value.status == status
 
 
 @pytest.fixture
