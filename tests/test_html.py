@@ -75,6 +75,20 @@ def test_ad_detail_fixture_full_parse(backend, fixtures_dir):
     assert len(ad.photos) >= 5
 
 
+def test_ad_detail_price_from_the_fixture(backend, fixtures_dir):
+    ad = backend.parse_ad((fixtures_dir / "html_ad_detail.html").read_text(encoding="utf-8"))
+    assert ad.price.label == "37 800 грн."
+    assert ad.price.value == 37800.0
+    assert ad.price.currency == "UAH"
+    assert "{" not in (ad.price.label or "")   # CSS з <style> не має потрапляти у label
+
+
+def test_listing_cards_carry_numeric_price(backend, fixtures_dir):
+    ads = backend.parse_cards((fixtures_dir / "html_listing.html").read_text(encoding="utf-8"), max_ads=20)
+    assert ads
+    assert [a.price.value for a in ads][:3] == [3400.0, 3600.0, 2700.0]
+
+
 def test_slug_id_not_decodable_returns_zero():
     assert _decode_slug_id("https://olx.ua/x-ID11HLHS.html") == 0
     assert _decode_slug_id("https://olx.ua/x-ID941340660.html") == 941340660

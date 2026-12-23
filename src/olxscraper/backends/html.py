@@ -120,7 +120,7 @@ class HtmlBackend:
                 id=int(m.group(1)) if m.group(1).isdigit() else _decode_slug_id(url),
                 title=h.get_text(strip=True) if h else title_el.get_text(strip=True),
                 url=url,
-                price=Price(label=price_el.get_text(strip=True) if price_el else None),
+                price=_parse_price(_safe_text(price_el)),
                 location=Location(city=(loc_el.get_text(strip=True) if loc_el else None)),
                 delivery=block.find("div", {"data-testid": "card-delivery-badge"}) is not None,
                 photo=(img or {}).get("src"),
@@ -151,18 +151,85 @@ class HtmlBackend:
                 src = img.get("src")
                 if src and src not in imgs:
                     imgs.append(src)
-        price_el = soup.find("h4", {"data-testid": "ad-price"}) or soup.find(
-            "p", {"data-testid": "ad-price"})
+        # The detail page has NO h4/p[data-testid="ad-price"] — the amount lives in a
+        # plain <h3> inside div[data-testid="ad-price-container"] (proved by
+        # tests/fixtures/html_ad_detail.html: text "37 800 грн."), which the old two
+        # selector tries never matched, so price was None even though the page paid.
+        price_el = (soup.find("h4", {"data-testid": "ad-price"})
+                    or soup.find("p", {"data-testid": "ad-price"})
+                    or soup.find(attrs={"data-testid": "ad-price-container"}))
         return AdFull(
             id=_extract_ad_id(html, soup) or 0,
             title=title.get_text(strip=True) if title else "",
             url="",
-            price=Price(label=price_el.get_text(strip=True) if price_el else None),
+            price=_parse_price(_safe_text(price_el)),
             description=desc.get_text(separator=" ", strip=True) if desc else "",
             photos=imgs,
             photo=imgs[0] if imgs else None,
             params={k: v for k, v in params.items() if k not in ("ID",)},
         )
+
+
+# OLX inlines emotion <style> blocks right next to the price text — in
+# tests/fixtures/html_ad_detail.html div[data-testid="ad-price-container"] wraps two
+# <style>…{font-size:var(…)}…</style> tags and only then <h3>37 800 грн.</h3>, and on
+# listing cards the CSS sits directly inside <p data-testid="ad-price">. A naive
+# el.get_text() concatenates that CSS into the label; a label containing "{" is the
+# fingerprint of that leak. beautifulsoup4 >= 4.13 hides Stylesheet strings from
+# get_text(), but the project requirement is >= 4.12, so we filter by parent tag and
+# stay safe on every version.
+_STYLE_TAGS = ("style", "script")
+
+
+def _safe_text(el) -> str | None:
+    """Human-readable text of an element, with <style>/<script> content dropped.
+
+    Deliberately NOT "the first h3/h4/h5/p/span child": on listing cards the amount
+    can be a *direct* text node of <p data-testid="ad-price"> with a "Договірна" chip
+    in a trailing <span> (fixture card 5: "700 грн." + <span>Договірна</span>), so
+    preferring a child tag would silently drop the number. Joining the element's own
+    non-CSS strings keeps both the amount and the negotiable marker.
+    """
+    if el is None:
+        return None
+    parts = [s.strip() for s in el.find_all(string=True)
+             if s.strip() and s.find_parent(_STYLE_TAGS) is None]
+    return " ".join(parts) or None
+
+
+# First number in the text, tolerating single-space thousands grouping ("37 800").
+_PRICE_NUM_RE = re.compile(r"\d[\d ]*\d|\d")
+_NEGOTIABLE_WORDS = frozenset({"договірна", "торг", "безкоштовно", "free"})
+
+
+def _parse_price(text: str | None) -> Price:
+    """Parse an OLX price string ("37 800 грн.", "Договірна", "150 $") into a Price.
+
+    No decimal-separator guessing: UAH prices on OLX carry no fractional part, and
+    guessing between "," and "." risks worse damage than truncation. OLX ad pages
+    also embed an __INIT_CONFIG__ JSON blob whose per-currency "priceFormat" is the
+    precise upgrade path if a fractional price is ever seen — deliberately not done
+    here, since that blob is JS-rendered state and churns with OLX front-end deploys.
+    """
+    # OLX separates digits and the currency word with NBSP/NARROW NBSP; collapse every
+    # run of whitespace (ASCII, NBSP \u00A0, thin \u2009, narrow \u202F, tabs) so the
+    # grouping and the label behave identically offline and live.
+    label = re.sub(r"[\s\u00a0\u2009\u202f]+", " ", text or "").strip()
+    if not label:
+        return Price()
+    m = _PRICE_NUM_RE.search(label)
+    value = float(m.group().replace(" ", "")) if m else None
+    low = label.lower().strip(" .")
+    negotiable = value is None and low in _NEGOTIABLE_WORDS
+    if re.search(r"грн|гривен", low):
+        currency = "UAH"
+    elif "$" in low or "usd" in low:
+        currency = "USD"
+    elif "€" in low or "eur" in low:
+        currency = "EUR"
+    else:
+        currency = None
+    return Price(value=value, currency=currency, label=label, negotiable=negotiable)
 
 
 def _decode_slug_id(url: str) -> int:
