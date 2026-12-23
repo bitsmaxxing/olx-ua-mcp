@@ -84,7 +84,8 @@ async def olx_search(
 ) -> list[dict]:
     """Search OLX.ua offers. Returns compact ads (id, title, price, city, url) without seller names.
 
-    On the HTML fallback, id is 0 and price.value null — follow the url; ad accepts it."""
+    On the HTML fallback, id is 0 — follow the url; ad accepts it. Prices carry both the
+    display label and a numeric value."""
     filters = SearchFilters(query=query, category_id=category_id, city_id=city_id,
                             price_from=price_from, price_to=price_to, sort=sort)
     with _guard():

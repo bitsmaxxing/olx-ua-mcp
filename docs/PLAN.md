@@ -78,8 +78,8 @@ Open list after the release:
       "url-only" in the model so nobody mistakes 0 for an id. The ad page itself does yield the id
       (`olx ad "<short-code url>"` → `id=937999758`, live 2026-12-21; `_extract_ad_id` already reads
       it from the footer, and the archived detail fixture pins it in a test).
-- [ ] **P1 — the highest-priority known fallback defect: the fallback detail loses the price.**
-      `parse_ad` reads `h4[data-testid=ad-price]`, then `p[data-testid=ad-price]`, but a detail page
+- [x] **P1 — closed (fix(html)):** parse_ad now also matches div[data-testid="ad-price-container"], and _parse_price() fills value/currency/negotiable from the label for both the detail and the cards (Price(value=...) never existed in html.py before). Proven by tests/test_html.py::test_ad_detail_price_from_the_fixture and ::test_listing_cards_carry_numeric_price (RED on the archived fixtures before the fix) and re-checked live 2026-12-23 (olx ad …IDXiXzd.html → value=459.0 currency=UAH).
+      Original defect (now fixed): `parse_ad` read `h4[data-testid=ad-price]`, then `p[data-testid=ad-price]`, but a detail page
       carries no `data-testid="ad-price"` at all (0 occurrences in the archived
       `tests/fixtures/html_ad_detail.html`, vs 52 on the archived listing page) — so it returns
       `price.label = None` / `price.value = None` **offline, on the fixture**: this is a selector
