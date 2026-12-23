@@ -380,3 +380,60 @@ async def test_deadline_classification_is_version_symmetric():
     # --- the asyncio-level fact that made the two versions differ (documented, not relied on) ---
     assert issubclass(asyncio.TimeoutError, Exception)
     assert not issubclass(asyncio.CancelledError, Exception)  # cancellation is never an OSError
+
+
+# --------------------------------------------------------------------------- #
+# V3: the CLI has no call cap (call_deadline_s=None); the REST phase budget still binds
+# --------------------------------------------------------------------------- #
+
+async def test_cli_path_has_no_call_cap():
+    """The CLI builds OlxService with call_deadline_s=None, which must mean NO cap on the logical
+    call — not a zero/hidden one. In 1.1.0 the CLI had no ceiling (worst REST path ~250-300s), so
+    silently cutting `olx search` off at 45s in 2.0.0 was a regression. A REST answer slower than
+    any real deadline must still come back with data, and the wall clock must prove we actually
+    waited rather than short-circuited a cap."""
+    svc = _svc(call_deadline_s=None, rate_interval_s=0.0)
+
+    async def slow_rest(*args, **kwargs):
+        await asyncio.sleep(0.3)
+        return [AdSummary(id=1, title="t", url="u")]
+
+    svc.rest.search = slow_rest
+    try:
+        t0 = time.monotonic()
+        ads = await svc.search(SearchFilters(query="x"), 5)
+        dt = time.monotonic() - t0
+    finally:
+        await svc.aclose()
+    assert ads and ads[0].title == "t"
+    assert dt >= 0.3, "returned early — a call cap is still being applied on the None path"
+
+    # Contrast makes the guard non-vacuous: the SAME slow answer does hit the wall the moment a
+    # finite cap exists, so it is the None branch (not a stub that always passes) that let it through.
+    capped = _svc(call_deadline_s=0.1, rate_interval_s=0.0)
+    capped.rest.search = slow_rest
+    try:
+        with pytest.raises(OlxError):
+            await capped.search(SearchFilters(query="x"), 5)
+    finally:
+        await capped.aclose()
+
+
+async def test_rest_phase_without_call_cap_is_still_bounded():
+    """None lifts only the CALL cap, never the inner rest_phase_s budget. With call_deadline_s=None
+    and a hanging REST, _rest_phase still times out at rest_phase_s and raises RestBudgetExhausted
+    (the reserve-present hand-off — with no outer cap the fallback always has the full clock after
+    it). Reaching here without None-awareness would raise TypeError on `0.3 < None`, so this also
+    pins that the arithmetic guards the None case, not just the MCP numeric case."""
+    svc = _svc(call_deadline_s=None, rest_phase_s=0.3, rate_interval_s=0.0)
+
+    async def hang_rest(*args, **kwargs):
+        await asyncio.sleep(30.0)
+
+    svc.rest.search = hang_rest
+    try:
+        await svc.add_watch("w", SearchFilters(query="x"), 5)  # local sqlite, no network
+        with pytest.raises(RestBudgetExhausted):
+            await svc.check_watch("w")  # no HTML fallback -> the budget error surfaces directly
+    finally:
+        await svc.aclose()

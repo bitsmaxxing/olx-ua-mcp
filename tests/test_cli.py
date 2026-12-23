@@ -136,7 +136,7 @@ def test_cli_transport_flag_does_not_leak_into_next_call(monkeypatch):
 # no OLX, no internet.
 _CLI_GATE_RUNNER = '''
 import gc, sys, threading
-from functools import partial
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 class Handler(BaseHTTPRequestHandler):
@@ -156,8 +156,15 @@ base = "http://127.0.0.1:%d" % server.server_address[1]
 
 from olxscraper import cli
 from olxscraper.config import Config
-# real OlxService, real shared HttpxTransport — only the endpoint is local
-cli.OlxService = partial(cli.OlxService, Config(base_url=base, transport_chain=("httpx",)))
+# real OlxService, real shared HttpxTransport — only the endpoint is local. cli._run now always
+# hands OlxService a positional Config (carrying call_deadline_s=None), so a prepended partial()
+# Config collides with it; instead force base_url/chain on whatever the CLI passes and keep its
+# other knobs, so the no-cap behaviour this test runs against stays the same as production.
+_RealService = cli.OlxService
+def _local_service(cfg=None, *, http_client=None, db_path=None):
+    forced = replace(cfg or Config(), base_url=base, transport_chain=("httpx",))
+    return _RealService(forced, http_client=http_client, db_path=db_path)
+cli.OlxService = _local_service
 rc = cli.main(["search", "x", "--db", ":memory:", "--json"])
 server.shutdown()
 server.server_close()
@@ -176,3 +183,29 @@ def test_cli_run_leaves_no_resource_warning(tmp_path):
     assert "[]" in proc.stdout  # the CLI really ran and served the answer
     assert "ResourceWarning" not in proc.stderr, proc.stderr
     assert proc.returncode == 0, proc.stderr
+
+
+# V3: the CLI must build its service with call_deadline_s=None (no MCP-style client-abort cap)
+def test_cli_builds_the_service_without_a_call_cap(monkeypatch):
+    """`olx …` has no ~60s client that aborts an unresponsive tool, so unlike MCP it must not
+    impose a call deadline on the user. _run hands OlxService a Config with call_deadline_s=None.
+    Capture that Config (real __init__ keeps it a genuine service; search stubbed -> no network)
+    and assert the cap is off with AND without --transport, since both branches are unified."""
+    from olxscraper.service import OlxService as RealService
+
+    caps: list = []
+
+    class _NoCapService(RealService):
+        def __init__(self, cfg=None, *, http_client=None, db_path=None):
+            caps.append(cfg.call_deadline_s if cfg is not None else "NO-CFG")
+            super().__init__(cfg, http_client=http_client, db_path=db_path)
+
+        async def search(self, filters, max_ads=None, *, use_cache=True):
+            return []
+
+    monkeypatch.delenv("OLX_TRANSPORT_CHAIN", raising=False)
+    monkeypatch.setattr(cli, "OlxService", _NoCapService)
+
+    assert cli.main(["search", "x", "--db", ":memory:"]) == 0
+    assert cli.main(["search", "x", "--transport", "httpx", "--db", ":memory:"]) == 0
+    assert caps == [None, None], "CLI must pass call_deadline_s=None, with and without --transport"

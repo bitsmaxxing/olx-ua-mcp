@@ -24,19 +24,22 @@ def _print_ads(ads, as_json: bool) -> None:
 
 
 async def _run(args) -> int:
+    # Config() is built fresh here so OLX_TRANSPORT_CHAIN still applies: transport_chain is a
+    # default_factory that reads the env at construction time, so no explicit plumbing is needed.
+    # --transport then beats that env value for THIS command only, handed to OlxService as an
+    # immutable Config rather than written to os.environ: olxscraper is an importable module, so an
+    # env write would leak into every later cli.main() in the same process (both build_transport
+    # calls consume it). Name validation stays where it is — in build_transport, which raises
+    # OlxError and main() turns into exit 3.
+    cfg = Config()
     transport = getattr(args, "transport", None)
     if transport:
-        # --transport beats OLX_TRANSPORT_CHAIN for THIS command only. Hand the override to
-        # OlxService as an immutable Config rather than writing os.environ: olxscraper is an
-        # importable module, so an env write leaks into every later cli.main() in the same
-        # process (Config.transport_chain reads that env in its default_factory, and both
-        # build_transport calls consume it). Name validation stays where it is — in
-        # build_transport, which raises OlxError and main() turns into exit 3.
-        cfg = replace(Config(), transport_chain=parse_transport_chain(transport))
-        svc = OlxService(cfg, db_path=args.db)
-    else:
-        # No flag: let OlxService build Config() itself so OLX_TRANSPORT_CHAIN still applies.
-        svc = OlxService(db_path=args.db)
+        cfg = replace(cfg, transport_chain=parse_transport_chain(transport))
+    # call_deadline_s=None for the CLI: that 45s cap is an MCP contract (a client aborts an
+    # unresponsive tool at ~60s), and `olx …` has no such ceiling — capping it here was a silent
+    # regression from 1.1.0, where the worst REST path ran ~250-300s. The CLI lets the inner
+    # phase budgets bound themselves and lets a slow-but-working call finish.
+    svc = OlxService(replace(cfg, call_deadline_s=None), db_path=args.db)
     try:
         return await _dispatch(svc, args)
     finally:

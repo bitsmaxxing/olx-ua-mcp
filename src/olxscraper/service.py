@@ -128,6 +128,11 @@ class OlxService:
         deliberately do NOT raise ``BlockedError``: a slow call is not a block and must not
         trigger the HTML fallback. ``asyncio.CancelledError`` is a ``BaseException`` and is
         left to propagate untouched (a client-side cancel still tears down the curl child)."""
+        if self.cfg.call_deadline_s is None:
+            # No cap: the CLI path (olx search/ad/...) has no MCP-style ~60s client abort, so
+            # cutting the call off here would only shorten the worst case below what 1.1.0 gave.
+            # Let the inner phases bound themselves and run to completion instead.
+            return await func(*args, **kwargs)
         try:
             return await asyncio.wait_for(func(*args, **kwargs), self.cfg.call_deadline_s)
         except asyncio.TimeoutError as exc:
@@ -142,7 +147,8 @@ class OlxService:
         already caps the whole call at ``call_deadline_s``; giving REST at most ``rest_phase_s``
         of it leaves ``call_deadline_s - rest_phase_s`` guaranteed for the fallback (invariants
         asserted in tests/test_budgets.py). The budget is ``min(rest_phase_s, call_deadline_s)``
-        — never more than the call allows.
+        — never more than the call allows. When ``call_deadline_s is None`` (the uncapped CLI
+        path) there is no outer cap to fit under, so the budget is simply ``rest_phase_s``.
 
         On expiry we raise ``RestBudgetExhausted`` *only when a reserve exists* (rest_phase_s
         < call_deadline_s): the REST phase could not deliver, and callers that have an HTML
@@ -150,14 +156,22 @@ class OlxService:
         timeout, not a refusal, and the message stays neutral (no promise of a fallback,
         because not every caller has one). With no reserve (call_deadline_s <= rest_phase_s)
         the phase IS the whole call, so we re-raise the timeout and let ``_within_deadline``
-        produce the plain ``OlxError`` a hung call deserves. Caught via ``asyncio`` so it is
+        produce the plain ``OlxError`` a hung call deserves. A ``None`` call_deadline_s counts
+        as reserve-present: with no outer cap the fallback is not squeezed, so the hand-off is
+        still the right signal. Caught via ``asyncio`` so it is
         identical on 3.10 and 3.11+ (TimeoutError is an OSError subclass there);
         ``CancelledError`` is never caught."""
-        budget = min(self.cfg.rest_phase_s, self.cfg.call_deadline_s)
+        budget = (self.cfg.rest_phase_s if self.cfg.call_deadline_s is None
+                  else min(self.cfg.rest_phase_s, self.cfg.call_deadline_s))
         try:
             return await asyncio.wait_for(self.retry.run(fn, *args), budget)
         except asyncio.TimeoutError as exc:
-            if self.cfg.rest_phase_s < self.cfg.call_deadline_s:
+            # ``None`` call_deadline_s (the CLI path) still HAS a reserve: with no outer cap the
+            # HTML fallback always gets the full wall clock after rest_phase_s expires, so a spent
+            # REST phase must still hand off via RestBudgetExhausted exactly as it does on MCP.
+            reserve = (True if self.cfg.call_deadline_s is None
+                       else self.cfg.rest_phase_s < self.cfg.call_deadline_s)
+            if reserve:
                 raise RestBudgetExhausted(
                     f"{what}: REST phase budget (rest_phase_s={self.cfg.rest_phase_s:g}s) "
                     "exhausted before a usable response from OLX."

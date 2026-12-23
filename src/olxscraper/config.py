@@ -58,12 +58,15 @@ class Config:
     #     this by raising rest_phase_s: that would starve the fallback (see the reserve test).
     #     Real OLX failures are fast, so both attempts normally complete well inside the budget.
     #   call_deadline_s — the ENTIRE logical call; the number MCP sees, kept under ~60s.
-    #     45 - rest_phase(30) = 15 s is guaranteed to the HTML fallback.
+    #     45 - rest_phase(30) = 15 s is guaranteed to the HTML fallback. ``None`` disables the
+    #     cap entirely: a cap is an MCP contract (a client aborts an unresponsive tool at ~60 s),
+    #     and the CLI has no such contract — `olx search` should run as long as the endpoints
+    #     take rather than be cut off mid-call. Default 45.0 (the MCP value) is unchanged.
     transport_hop_timeout_s: float = 5.0
     jina_hop_timeout_s: float = 12.0
     chain_deadline_s: float = 22.0
     rest_phase_s: float = 30.0
-    call_deadline_s: float = 45.0
+    call_deadline_s: float | None = 45.0
     # Redirect cap. httpx defaulted to 20 (→ up to 21 requests on ONE hop, and curl follows
     # every redirect by default); a real OLX redirect is 1 hop, so 3 is already generous and
     # a redirect loop degrades to the next route fast instead of looping ~20 times.
