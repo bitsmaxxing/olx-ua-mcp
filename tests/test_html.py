@@ -1,9 +1,10 @@
 import pytest
 
 from olxscraper.backends.base import BlockedError, OlxError
-from olxscraper.backends.html import HtmlBackend, _decode_slug_id
+from olxscraper.backends.html import HtmlBackend, _decode_slug_id, _parse_price
 from olxscraper.backends.transport import TransportFailure
 from olxscraper.config import Config
+from olxscraper.models import Price
 
 CATEGORY_COUNT = 16
 
@@ -87,6 +88,53 @@ def test_listing_cards_carry_numeric_price(backend, fixtures_dir):
     ads = backend.parse_cards((fixtures_dir / "html_listing.html").read_text(encoding="utf-8"), max_ads=20)
     assert ads
     assert [a.price.value for a in ads][:3] == [3400.0, 3600.0, 2700.0]
+    # the emotion <style> blocks live INSIDE the same <p data-testid="ad-price">;
+    # a "{" in any label means the CSS leaked through _safe_text again
+    assert all("{" not in (a.price.label or "") for a in ads)
+    # the negotiable rule must not be dead code on real markup
+    assert any(a.price.negotiable for a in ads), "no fixture card marked negotiable"
+
+
+def test_negotiable_chip_is_reported(backend, fixtures_dir):
+    # archived card 5 is "700 грн.Договірна": amount + haggling chip in one element
+    ads = backend.parse_cards((fixtures_dir / "html_listing.html").read_text(encoding="utf-8"), max_ads=20)
+    chip = [a for a in ads if a.price.value == 700.0]
+    assert chip, "expected a 700 грн. card in the fixture"
+    assert chip[0].price.negotiable is True
+    assert chip[0].price.currency == "UAH"
+
+
+@pytest.mark.parametrize("text, value, currency, negotiable", [
+    ("Договірна", None, None, True),
+    ("Ціна: договірна", None, None, True),            # no longer requires exact label
+    ("12 800 грн. Договірна", 12800.0, "UAH", True),  # amount + chip (the 21% case)
+    ("0 грн.", 0.0, "UAH", False),                    # zero is a price, not None
+    ("150 $", 150.0, "USD", False),
+    ("150 UAH", 150.0, "UAH", False),                 # п.4: "uah" now maps to UAH
+    ("1 234,56 грн.", 1234.0, "UAH", False),          # known compromise: no decimal guessing, копійки зрізаються
+    ("−5% 3 400 грн.", 3400.0, "UAH", False),         # amount = longest candidate, not the "5"
+    ("Безкоштовно", None, None, True),
+    ("free", None, None, True),
+])
+def test_parse_price_edge_cases(text, value, currency, negotiable):
+    p = _parse_price(text)
+    assert p.value == value
+    assert p.currency == currency
+    assert p.negotiable is negotiable
+
+
+def test_parse_price_empty_is_bare_price():
+    assert _parse_price("") == Price()
+    assert _parse_price(None) == Price()
+
+
+def test_price_element_comment_does_not_become_the_amount(backend):
+    # find_all(string=True) also yields Comment nodes; their text must never reach
+    # the label/amount — here a CSS-in-comment "3 400" sits next to the real "5 грн."
+    ad = backend.parse_ad("<div data-testid=\"ad-price-container\">"
+                          "<!-- .x{content:'3 400'} --><h3>5 грн.</h3></div>")
+    assert ad.price.value == 5.0
+    assert ad.price.label == "5 грн."
 
 
 def test_slug_id_not_decodable_returns_zero():

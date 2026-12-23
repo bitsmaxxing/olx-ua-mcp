@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment, Doctype
 
 from ..config import Config
 from ..models import AdFull, AdSummary, Category, Location, Price, SearchFilters
@@ -155,9 +155,13 @@ class HtmlBackend:
         # plain <h3> inside div[data-testid="ad-price-container"] (proved by
         # tests/fixtures/html_ad_detail.html: text "37 800 грн."), which the old two
         # selector tries never matched, so price was None even though the page paid.
-        price_el = (soup.find("h4", {"data-testid": "ad-price"})
-                    or soup.find("p", {"data-testid": "ad-price"})
-                    or soup.find(attrs={"data-testid": "ad-price-container"}))
+        # The container goes FIRST on purpose: h4/p[data-testid="ad-price"] match
+        # anywhere in the document, so SSR recommendation blocks or a deleted-ad page
+        # showing "similar offers" could supply some OTHER ad's price — and a wrong
+        # number is worse than None. The h4/p tries stay as fallbacks for older shapes.
+        price_el = (soup.find(attrs={"data-testid": "ad-price-container"})
+                    or soup.find("h4", {"data-testid": "ad-price"})
+                    or soup.find("p", {"data-testid": "ad-price"}))
         return AdFull(
             id=_extract_ad_id(html, soup) or 0,
             title=title.get_text(strip=True) if title else "",
@@ -192,12 +196,16 @@ def _safe_text(el) -> str | None:
     """
     if el is None:
         return None
+    # isinstance filter: find_all(string=True) yields NavigableString SUBCLASSES too —
+    # Comment and Doctype. HTML comments inside a price element are as dangerous as
+    # <style>: `<!-- .x{content:'3 400'} --><h3>5 грн.</h3>` would yield value=3400.
     parts = [s.strip() for s in el.find_all(string=True)
-             if s.strip() and s.find_parent(_STYLE_TAGS) is None]
+             if s.strip() and not isinstance(s, (Comment, Doctype))
+             and s.find_parent(_STYLE_TAGS) is None]
     return " ".join(parts) or None
 
 
-# First number in the text, tolerating single-space thousands grouping ("37 800").
+# Number candidates in the text, tolerating single-space thousands grouping ("37 800").
 _PRICE_NUM_RE = re.compile(r"\d[\d ]*\d|\d")
 _NEGOTIABLE_WORDS = frozenset({"договірна", "торг", "безкоштовно", "free"})
 
@@ -217,11 +225,24 @@ def _parse_price(text: str | None) -> Price:
     label = re.sub(r"[\s\u00a0\u2009\u202f]+", " ", text or "").strip()
     if not label:
         return Price()
-    m = _PRICE_NUM_RE.search(label)
-    value = float(m.group().replace(" ", "")) if m else None
+    # The amount is the candidate with the most digits, not the leftmost one: a
+    # marketing label like "−5% 3 400 грн." must yield 3400, not the "5" from "5%"
+    # (ties keep the leftmost candidate — max() returns the first maximum).
+    candidates = _PRICE_NUM_RE.findall(label)
+    value = None
+    if candidates:
+        best = max(candidates, key=lambda c: len(c.replace(" ", "")))
+        value = float(best.replace(" ", ""))
     low = label.lower().strip(" .")
-    negotiable = value is None and low in _NEGOTIABLE_WORDS
-    if re.search(r"грн|гривен", low):
+    # "договірна"/"торг" as a *substring* of a price element is always about haggling:
+    # the old exact-label rule (value is None and low in _NEGOTIABLE_WORDS) returned a
+    # confident negotiable=False on 11 of the 52 archived listing cards ("12 800 грн.
+    # Договірна", "26 000 грн. Договірна", …) and missed "Ціна: договірна" — 21% of
+    # cards lied. The equality branch stays for number-less labels (безкоштовно/free)
+    # where the whole label IS the word.
+    negotiable = ("договірна" in low or "торг" in low
+                  or (value is None and low in _NEGOTIABLE_WORDS))
+    if re.search(r"гривн|uah|грн", low):
         currency = "UAH"
     elif "$" in low or "usd" in low:
         currency = "USD"
