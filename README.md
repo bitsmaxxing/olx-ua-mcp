@@ -177,7 +177,7 @@ redirect inside a fetch is a real request on top, capped by `max_redirects`.
   default chain went to the network *before* dying in SQLite.
 - New `RestBudgetExhausted(OlxError)`: the REST phase spent `rest_phase_s` without a usable
   answer. It is deliberately **not** a `BlockedError` — a timeout must not be reported as a
-  block — and for calls that have a fallback (`search`, `ad <url>`) it is the fallback trigger.
+  block — and for calls that have a fallback (`olx_search`, `olx_ad <url>`) it is the fallback trigger.
 - Failure text now matches the cause: a timeout says "did not answer the API within the 30s
   REST time budget … retry shortly", a real refusal says "OLX refused the API (HTTP 429,
   likely a temporary rate-limit) … back off". Previously any fallback failure could be
@@ -194,13 +194,21 @@ Breaking for anyone who imported it; there is no replacement constant.
 
 ### Worst-case latency
 
-Every tool call that goes to the network — `search`, `ad`, `categories`, `watch_check` — returns
-within `call_deadline_s` (45 s), with data or with an `OlxError`: inside the ~60 s at which typical
-MCP clients abort an unresponsive tool, and with no unbounded hang (the "429 everywhere" search used
-to run ~290 s). Typical calls are still fast; only the pathological case is capped. The two
-local-only tools, `watch_add` and `watch_list`, are uncapped by design, not by oversight: they are a
-synchronous SQLite call and `asyncio.wait_for` cannot interrupt one, so a deadline there would be an
-illusion — a wedged disk surfaces as an SQLite error instead.
+Every network tool call — `olx_search`, `olx_ad`, `olx_categories`, `olx_watch_check` — is bounded
+end to end. Over **MCP** that bound is `call_deadline_s` (45 s): the call returns with data or an
+`OlxError` inside the ~60 s at which typical MCP clients abort an unresponsive tool, with no
+unbounded hang (the "429 everywhere" search used to run ~290 s). Typical calls are still fast; only
+the pathological case is capped.
+
+The **CLI** has no client-abort contract to satisfy, so it does not use the 45 s ceiling — but that
+is *not* "unbounded": a spent REST phase still hands off to the HTML fallback at `rest_phase_s`
+(30 s), and each fallback fetch is bounded by `chain_deadline_s` (22 s), so the worst case for
+`olx search` / `olx ad <url>` is ~52–55 s — still far below the ~290 s the pre-budget 1.1.0 path
+could reach.
+
+The two local-only tools, `olx_watch_add` and `olx_watch_list`, are uncapped by design, not by
+oversight: they are a synchronous SQLite call and `asyncio.wait_for` cannot interrupt one, so a
+deadline there would be an illusion — a wedged disk surfaces as an SQLite error instead.
 
 ## How requests are made (transport chain)
 
@@ -329,7 +337,7 @@ src/olxscraper/
   numeric id has no HTML path, so it raises instead. A fallback **card** carries the right `url`,
   title and price label but its `id` is `0`, because live OLX listing links use short codes
   (`…-ID11tKAm.html`) that are not numerically decodable — after a fallback, follow the `url`
-  instead of passing an id to `ad`. The ad *page* does recover the real numeric id from its footer
+  instead of passing an id to `olx_ad`. The ad *page* does recover the real numeric id from its footer
   (re-checked on a live ad 2026-12-21: `id=937999758`). Fixed: the fallback detail reads
   `div[data-testid="ad-price-container"]` and yields `label` + numeric `value` (test:
   `tests/test_html.py::test_ad_detail_price_from_the_fixture`).
@@ -340,4 +348,4 @@ src/olxscraper/
   parsed out of the home page's top menu (`home-categories-menu-row`), promo links skipped — 16 of
   them in the archived capture the parser is tested against.
 - Sub-category browse exists in **neither** backend: pick a top-level `category_id` and filter it
-  with `search`. The set is OLX's home menu, so it moves when OLX moves it.
+  with `olx_search`. The set is OLX's home menu, so it moves when OLX moves it.

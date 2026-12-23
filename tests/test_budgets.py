@@ -19,7 +19,7 @@ import pytest
 from olxscraper.backends.base import BlockedError, OlxError
 from olxscraper.backends.transport import ChainedTransport, HttpResult, TransportFailure
 from olxscraper.config import Config
-from olxscraper.models import AdSummary, SearchFilters
+from olxscraper.models import AdFull, AdSummary, SearchFilters
 from olxscraper.service import OlxService, RestBudgetExhausted
 
 
@@ -437,3 +437,59 @@ async def test_rest_phase_without_call_cap_is_still_bounded():
             await svc.check_watch("w")  # no HTML fallback -> the budget error surfaces directly
     finally:
         await svc.aclose()
+
+
+# --------------------------------------------------------------------------- #
+# V3 composition: an uncapped (CLI) call must degrade to HTML exactly like a capped (MCP) one.
+# These are the behavioural guarantee the per-layer tests above do NOT cover — and they go RED
+# if _rest_phase stops treating call_deadline_s=None as reserve-present (no RestBudgetExhausted ->
+# the raw wait_for TimeoutError escapes _search/_ad instead of triggering the fallback).
+# --------------------------------------------------------------------------- #
+
+async def test_search_without_call_cap_falls_back_to_html_when_rest_times_out():
+    """call_deadline_s=None (the CLI path) must NOT lose the HTML hand-off: a REST that hangs past
+    rest_phase_s still becomes RestBudgetExhausted and _search runs the fallback, returning cards
+    rather than an exception. Same outcome test_slow_rest_still_leaves_budget_for_html_fallback
+    pins for a capped MCP call — the cap must not be what makes the fallback fire."""
+    svc = _svc(call_deadline_s=None, rest_phase_s=0.2, rate_interval_s=0.0)
+
+    async def hang_rest(*args, **kwargs):
+        await asyncio.sleep(30.0)
+
+    svc.rest.search = hang_rest
+
+    invoked: list[int] = []
+
+    async def fallback(filters, n):
+        invoked.append(n)
+        return [AdSummary(id=1, title="t", url="u")]
+
+    svc.html.search = fallback
+    try:
+        ads = await svc.search(SearchFilters(query="x"), 5)
+    finally:
+        await svc.aclose()
+    assert invoked == [5], "HTML fallback was never invoked on the uncapped path"
+    assert ads and ads[0].title == "t"
+
+
+async def test_ad_url_without_call_cap_falls_back_to_html():
+    """Same hand-off for `olx ad <url>` with call_deadline_s=None: the numeric id parsed out of the
+    url is fetched via REST (get_ad), it hangs, rest_phase_s expires -> RestBudgetExhausted -> _ad
+    follows the URL through the HTML fallback and returns a real AdFull, not an exception."""
+    svc = _svc(call_deadline_s=None, rest_phase_s=0.2, rate_interval_s=0.0)
+
+    async def hang_ad(*args, **kwargs):
+        await asyncio.sleep(30.0)
+
+    svc.rest.get_ad = hang_ad
+
+    async def fallback(id_or_url):
+        return AdFull(id=941340660, title="t", url="u")
+
+    svc.html.get_ad_by_url = fallback
+    try:
+        ad = await svc.ad("https://www.olx.ua/d/uk/obyavlenie/tp-941340660.html")
+    finally:
+        await svc.aclose()
+    assert isinstance(ad, AdFull) and ad.id == 941340660

@@ -106,13 +106,13 @@ async def test_lifespan_without_a_singleton_is_silent(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# P3: watch_add / watch_list must translate client errors like every other tool
+# P3: olx_watch_add / olx_watch_list must translate client errors like every other tool
 # --------------------------------------------------------------------------- #
 
 async def test_watch_tools_on_a_closed_service_return_tool_error(monkeypatch):
-    """watch_add and watch_list were the only tools NOT wrapped in _guard(), so a closed
+    """olx_watch_add and olx_watch_list were the only tools NOT wrapped in _guard(), so a closed
     service (P1 OlxError, or a raw sqlite3.ProgrammingError pre-P1) escaped straight into
-    the MCP protocol. They must surface a ToolError, like watch_check and the rest."""
+    the MCP protocol. They must surface a ToolError, like olx_watch_check and the rest."""
     svc = OlxService(Config(), db_path=":memory:")
     await svc.aclose()  # closed → service().list_watches() now raises OlxError
     monkeypatch.setattr(mcp_server, "_service", svc)
