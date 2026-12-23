@@ -1,8 +1,10 @@
 """MCP server exposing OLX tools (stdio). mcp SDK 2.x (MCPServer).
 
-Tool names carry no ``olx_`` prefix: MCP clients namespace tools by the server name
-already (Hermes, Claude Code, Codex -> ``mcp__olx__search``), so the prefix only
-repeated the word (``mcp__olx__olx_search``).
+Tool names keep the ``olx_`` prefix deliberately: they are the contract published in 1.1.0,
+and PR #2 dropped the prefix so clients would read ``mcp__olx__search`` — reverted, because
+the rename was never released and it would break every user's ``tools.include`` / allowlist.
+``mcp__olx__olx_search`` says "olx" twice, but that cosmetic doubling is not worth silently
+breaking downstream allowlists over.
 
 Never print() to stdout here — stdout is the protocol channel; logs go to stderr.
 """
@@ -64,14 +66,14 @@ def service() -> OlxService:
 
 
 @mcp.tool()
-async def categories() -> list[dict]:
+async def olx_categories() -> list[dict]:
     """List top-level OLX.ua categories (id + name). Start here for category searches."""
     with _guard():
         return [c.model_dump() for c in await service().categories()]
 
 
 @mcp.tool()
-async def search(
+async def olx_search(
     query: Annotated[str | None, Field(description="Free-text search, e.g. 'lcd монітор'")] = None,
     category_id: Annotated[int | None, Field(description="OLX numeric category id")] = None,
     city_id: Annotated[int | None, Field(description="OLX numeric city id (Київ=268)")] = None,
@@ -93,7 +95,7 @@ async def search(
 
 
 @mcp.tool()
-async def ad(
+async def olx_ad(
     id_or_url: Annotated[str, Field(description="Numeric ad id or full OLX ad URL")],
 ) -> dict:
     """Full details of one ad: description, params, photos, delivery. Seller name is hidden.
@@ -105,7 +107,7 @@ async def ad(
 
 
 @mcp.tool()
-async def watch_add(
+async def olx_watch_add(
     name: Annotated[str, Field(min_length=1, max_length=60)],
     query: Annotated[str | None, Field(description="Search text for the saved watch")] = None,
     category_id: int | None = None,
@@ -120,8 +122,8 @@ async def watch_add(
 
 
 @mcp.tool()
-async def watch_check(
-    name: Annotated[str, Field(description="Watch name created by watch_add")],
+async def olx_watch_check(
+    name: Annotated[str, Field(description="Watch name created by olx_watch_add")],
 ) -> list[dict]:
     """Re-run a saved watch; returns ONLY ads never seen before (dedup via SQLite)."""
     with _guard():
@@ -130,7 +132,7 @@ async def watch_check(
 
 
 @mcp.tool()
-async def watch_list() -> list[dict]:
+async def olx_watch_list() -> list[dict]:
     """List saved watches with their filters and last check time."""
     with _guard():
         return service().list_watches()

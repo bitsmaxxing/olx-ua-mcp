@@ -20,8 +20,11 @@ exception taxonomy) → T-A2 (lifecycle) → T-A3 (time budgets; the post-review
 
 What changed in behaviour:
 
-- **PR #2** — tools are `categories|search|ad|watch_add|watch_check|watch_list`; clients now
-  address `mcp__olx__search`. Breaking for allowlists that pinned `olx_*` → major version.
+- **PR #2 — REVERTED (never shipped)**: it renamed the tools to `categories|search|ad|…`, but
+  the tools stay `olx_categories|olx_search|olx_ad|olx_watch_add|olx_watch_check|olx_watch_list`.
+  The last tag (v1.1.0) predates the rename, so nothing downstream had the new names, yet dropping
+  the prefix would break every user's `tools.include` / allowlist that pinned the published `olx_*`
+  names — the `olx_` prefix is the contract. **Do NOT "clean up" the prefix again.**
 - **T-A1** — redirects are followed (curl `-L`, httpx `follow_redirects`) and a bare 3xx now
   counts as a route failure, so a trailing-slash-less listing URL (a 301 + empty body) no
   longer reads as an empty page.

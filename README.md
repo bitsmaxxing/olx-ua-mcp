@@ -6,8 +6,9 @@
 
 OLX.ua offers client for your AI agent: **MCP server**, **CLI** and **Python library**.
 
-MCP tools: `categories` · `search` · `ad` · `watch_add` · `watch_check` · `watch_list`
-(no `olx_` prefix — clients already namespace tools by server name: `mcp__olx__search`).
+MCP tools: `olx_categories` · `olx_search` · `olx_ad` · `olx_watch_add` · `olx_watch_check` ·
+`olx_watch_list` — the `olx_` prefix is the published v1.1.0 contract, so in clients the tools
+read as `mcp__olx__olx_search`.
 Primary backend is OLX's internal mobile REST API — one request per page of 40 ads, so a search of
 up to 40 ads costs one call (the hard cap is 100). The HTML parser is the resilience fallback and
 it is weaker by construction: a fallback card has no numeric ad id, and neither a card nor a detail
@@ -80,7 +81,7 @@ mcp_servers:
     args: ["olx-ua-mcp"]
     enabled: true
     tools:
-      include: [categories, search, ad, watch_add, watch_check, watch_list]
+      include: [olx_categories, olx_search, olx_ad, olx_watch_add, olx_watch_check, olx_watch_list]
 ```
 
 Or add it from the shell (`--args` must come last), then pick the tools interactively:
@@ -97,7 +98,7 @@ Then just ask your agent:
 > *Find LCD monitors under 5000 грн in Kyiv, newest first.*
 > *Add a watch for "rtx 3060" in Lviv and tell me when something new appears.*
 
-Watch dedup is persistent: `watch_check` returns only never-seen ads (local SQLite,
+Watch dedup is persistent: `olx_watch_check` returns only never-seen ads (local SQLite,
 `~/.local/share/olx-mcp/`).
 
 ## Use it as a CLI
@@ -121,24 +122,13 @@ The library reads exactly three environment variables, all of them when a `Confi
 
 ## Breaking changes in 2.0.0
 
-### MCP tool names: the `olx_` prefix is gone
+### MCP tool names: unchanged from 1.1.0
 
-| 1.1.0 | 2.0.0 |
-|---|---|
-| `olx_categories` | `categories` |
-| `olx_search` | `search` |
-| `olx_ad` | `ad` |
-| `olx_watch_add` | `watch_add` |
-| `olx_watch_check` | `watch_check` |
-| `olx_watch_list` | `watch_list` |
-
-MCP clients already namespace tools by server name, so the old names said "olx" twice:
-`mcp__olx__olx_search` is now `mcp__olx__search`. The CLI (`olx search …`) is unchanged.
-
-**If your client pins tool names in an allowlist, edit it** — Hermes `tools.include`,
-Claude Code / Codex permission entries `mcp__olx__<tool>`. An allowlist entry that names a
-tool the server does not publish produces no error: the tool simply never shows up. After
-renaming, reload the server (`/reload mcp` in Hermes, restart elsewhere).
+The MCP tool names did **not** change in 2.0.0 relative to 1.1.0 — they are still
+`olx_categories` · `olx_search` · `olx_ad` · `olx_watch_add` · `olx_watch_check` ·
+`olx_watch_list` — so no allowlist or `tools.include` edits are needed. (An unreleased branch
+briefly stripped the `olx_` prefix, but that rename was never published and has been reverted
+because it would have broken pinned allowlists; see `docs/PLAN.md`, Phase 10.)
 
 ### `Config.timeout_s` is removed
 

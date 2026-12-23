@@ -23,9 +23,12 @@ def install_fake_service(monkeypatch):
 async def test_tools_registered():
     tools = await mcp_server.mcp.list_tools()
     names = {t.name for t in tools}
-    assert names == {"categories", "search", "ad",
-                     "watch_add", "watch_check", "watch_list"}
-    assert not any(n.startswith("olx_") for n in names), "server name already prefixes the tool"
+    assert names == {"olx_categories", "olx_search", "olx_ad",
+                     "olx_watch_add", "olx_watch_check", "olx_watch_list"}
+    # The olx_ prefix is the published v1.1.0 contract. PR #2 stripped it for aesthetics
+    # (clients already namespace by server name: mcp__olx__olx_search), but the rename was
+    # never released and would have broken every user's tools.include / allowlist — reverted.
+    assert all(n.startswith("olx_") for n in names), "olx_ prefix is the v1.1.0 contract"
 
 
 async def test_search_description_conditions_the_id_promise():
@@ -37,7 +40,7 @@ async def test_search_description_conditions_the_id_promise():
     caveat (the fallback / the literal 0) AND point at `url`. Reverting to the
     unconditional text leaves no such sentence and turns this red."""
     tools = {t.name: t for t in await mcp_server.mcp.list_tools()}
-    desc = (tools["search"].description or "").lower()
+    desc = (tools["olx_search"].description or "").lower()
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", desc) if s.strip()]
     guarded = [s for s in sentences
                if re.search(r"\bid\b", s)
@@ -51,7 +54,7 @@ async def test_search_description_conditions_the_id_promise():
 
 async def test_search_hides_seller_names(monkeypatch):
     install_fake_service(monkeypatch)
-    out = await mcp_server.search(query="ноутбук", limit=5)
+    out = await mcp_server.olx_search(query="ноутбук", limit=5)
     assert len(out) == 5
     assert all("seller" not in item for item in out)
     assert all(item["title"] and item["url"] for item in out)
@@ -59,19 +62,19 @@ async def test_search_hides_seller_names(monkeypatch):
 
 async def test_ad_tool_excludes_seller(monkeypatch):
     install_fake_service(monkeypatch)
-    ad = await mcp_server.ad(id_or_url="941340660")
+    ad = await mcp_server.olx_ad(id_or_url="941340660")
     assert ad["id"] == 941340660 and "seller" not in ad
 
 
 async def test_watch_add_check_roundtrip(monkeypatch):
     install_fake_service(monkeypatch)
-    msg = await mcp_server.watch_add(name="nb", query="ноутбук", limit=10)
+    msg = await mcp_server.olx_watch_add(name="nb", query="ноутбук", limit=10)
     assert "saved" in msg
-    first = await mcp_server.watch_check("nb")
+    first = await mcp_server.olx_watch_check("nb")
     assert len(first) > 0
-    again = await mcp_server.watch_check("nb")
+    again = await mcp_server.olx_watch_check("nb")
     assert again == []
-    listed = await mcp_server.watch_list()
+    listed = await mcp_server.olx_watch_list()
     assert listed and listed[0]["name"] == "nb"
 
 
@@ -114,9 +117,9 @@ async def test_watch_tools_on_a_closed_service_return_tool_error(monkeypatch):
     await svc.aclose()  # closed → service().list_watches() now raises OlxError
     monkeypatch.setattr(mcp_server, "_service", svc)
     with pytest.raises(ToolError):
-        await mcp_server.watch_list()
+        await mcp_server.olx_watch_list()
     with pytest.raises(ToolError):
-        await mcp_server.watch_add(name="w", query="x")
+        await mcp_server.olx_watch_add(name="w", query="x")
 
 
 def test_server_import_module_exists_at_the_declared_floor():
