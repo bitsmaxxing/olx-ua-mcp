@@ -228,6 +228,21 @@ def _parse_price(text: str | None) -> Price:
     # The amount is the candidate with the most digits, not the leftmost one: a
     # marketing label like "−5% 3 400 грн." must yield 3400, not the "5" from "5%"
     # (ties keep the leftmost candidate — max() returns the first maximum).
+    # KNOWN TRADE-OFF: a longer NON-price number in the same element (a stray ad id,
+    # a timestamp) now WINS over the amount — "3 400 грн. 943438197" parses as
+    # 943438197.0. Not observed on archived OLX markup: 0 of the 53 price elements
+    # (52 listing cards + 1 detail container) have more than one numeric run, and the
+    # longest candidate across all of them is 5 digits.
+    # Related: _PRICE_NUM_RE (\d[\d ]*\d) is greedy about spaces, so two amounts
+    # separated by NOTHING but a space GLUE into one monster candidate —
+    # "3 400 2 900" yields 34002900.0. A currency word breaks the run, so the
+    # realistic two-amount label "3 400 грн. 2 900 грн." parses correctly as 3400.0.
+    # This glueing is NEW behaviour introduced by this fix: before it the HTML path
+    # never parsed numbers at all (Price(value=...) appeared nowhere in the file),
+    # so there was no pre-existing hazard to preserve. The only known defense is
+    # _safe_text's narrow surface — only p[data-testid="ad-price"] and
+    # div[data-testid="ad-price-container"] are ever fed here — not the regex.
+    # Kept as a documented boundary; speculative guards deliberately not added.
     candidates = _PRICE_NUM_RE.findall(label)
     value = None
     if candidates:
