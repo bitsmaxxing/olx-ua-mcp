@@ -1,15 +1,7 @@
-"""Request/time budgets for one logical call (T-A3).
-
-Worst case measured before T-A3: with "429 everywhere" a single ``search()`` fired 12 REST
-requests (RetryTransport's 4 attempts x 3 routes) + 2 HTML fallback = ~14, over ~290s of
-wall clock — which a ~60s MCP client kills as a "hung tool". After T-A3 the same scenario
-must stay at <= 8 requests (2 attempts x 3 routes + 2 HTML) and <= call_deadline_s.
-
-The version trap these tests also guard (see test_deadline_classification_is_version_symmetric):
-asyncio.wait_for raises asyncio.TimeoutError, which on Python 3.11+ IS a subclass of OSError
-(on 3.10 it is not). Our deadline handling must catch asyncio.TimeoutError at the *wrapper*
-and convert it, so a raw timeout never surfaces as an OSError to the chain/rest layer.
-"""
+"""Request/time budgets for one logical call: request count, the call deadline, and the
+rest_phase reserve that guarantees the HTML fallback. A spent budget is RestBudgetExhausted, never
+a fake block. Deadline classification must stay identical across 3.10 and 3.11+ (see
+test_deadline_classification_is_version_symmetric)."""
 import asyncio
 import time
 
@@ -57,7 +49,7 @@ def _svc(**cfgkw):
 
 
 # --------------------------------------------------------------------------- #
-# wiring: the knobs T-A3 promises
+# wiring: the budget knobs
 # --------------------------------------------------------------------------- #
 
 def test_config_has_the_budget_fields_and_no_legacy_timeout():
@@ -72,24 +64,22 @@ def test_config_has_the_budget_fields_and_no_legacy_timeout():
 
 
 def test_chain_deadline_covers_all_hops():
-    """chain_deadline_s must be >= the sum of the three hops, else a slow first hop starves
-    a later route (jina) before it can use its own hop budget. This is exactly the bug in the
-    first T-A3 numbers (chain 18 < 8+8+18=34), asserted so nobody re-tightens it."""
+    """chain_deadline_s >= hop*2 + jina, else a slow first hop starves a later route before it can
+    use its own hop budget."""
     c = Config()
     assert c.chain_deadline_s >= c.transport_hop_timeout_s * 2 + c.jina_hop_timeout_s
 
 
 def test_fallback_has_a_reserve_budget():
-    """call_deadline_s - rest_phase_s must leave at least two hops for the HTML fallback,
-    else the fallback is dead code (the original 40 - ~36 available to REST left it <1 hop)."""
+    """call_deadline_s - rest_phase_s must leave >= two hops for the HTML fallback, or it is dead."""
     c = Config()
     assert c.call_deadline_s - c.rest_phase_s >= c.transport_hop_timeout_s * 2
 
 
 def test_invariants_would_reject_the_previous_numbers():
-    """Proof these two guards have teeth: the numbers T-A3 was FIRST shipped with
-    (hop 8, jina 18, chain 18, call 40, no rest_phase) violate both. Kept so the guard is
-    never mistaken for a tautology that only the new numbers happen to satisfy."""
+    """Proof the two guards have teeth: an earlier set of numbers (hop 8, jina 18, chain 18,
+    call 40, no rest_phase) violates both, so the guard isn't a tautology the current values
+    merely happen to satisfy."""
     old_hop, old_jina, old_chain, old_call = 8.0, 18.0, 18.0, 40.0
     # (1) chain (18) did not cover hop*2 + jina (34): jina would starve on the first pass
     assert not (old_chain >= old_hop * 2 + old_jina)
@@ -99,8 +89,7 @@ def test_invariants_would_reject_the_previous_numbers():
 
 
 async def test_service_retry_makes_two_attempts():
-    """RetryTransport's 4 attempts was the main request multiplier; the facade now pins it
-    to 2 so one chain pass = 2 * len(chain) requests, not 4 * len(chain)."""
+    """The facade pins RetryTransport to 2 attempts, so one chain pass = 2 * len(chain) requests."""
     svc = _svc()
     try:
         assert svc.retry.max_attempts == 2
@@ -113,8 +102,7 @@ async def test_service_retry_makes_two_attempts():
 # --------------------------------------------------------------------------- #
 
 async def test_429_everywhere_bounds_requests_at_eight():
-    """The headline number: 2 attempts x 3 REST routes + 2 HTML routes == 8 requests on one
-    logical search(), not the 14 measured before T-A3."""
+    """2 attempts x 3 REST routes + 2 HTML routes == 8 requests on one logical search()."""
     counter = {"n": 0}
     svc = _svc(rate_interval_s=0.0)  # keep the limiter off the real clock
     try:
@@ -128,7 +116,7 @@ async def test_429_everywhere_bounds_requests_at_eight():
         with pytest.raises(BlockedError):
             await svc.search(SearchFilters(query="x"), 5)
         assert counter["n"] == 8
-        assert counter["n"] <= 8  # the budget the ticket guarantees
+        assert counter["n"] <= 8  # the guaranteed request budget
     finally:
         await svc.aclose()
 
@@ -230,12 +218,9 @@ async def test_call_deadline_bounds_the_html_fallback():
 # --------------------------------------------------------------------------- #
 
 async def test_slow_rest_still_leaves_budget_for_html_fallback():
-    """The whole point of rest_phase_s (T-A3 revision): if REST is slow, the retry loop is
-    cut off at rest_phase_s and handed to the HTML fallback, which must still get its
-    reserved slice of call_deadline_s and actually run — not be killed by the outer cap.
-
-    rest_phase (0.3) < call_deadline (2.0) -> a hang in REST becomes the fallback trigger
-    (RestBudgetExhausted) at 0.3s, and the fallback completes in the reserved 1.7s."""
+    """rest_phase_s's whole point: slow REST is cut off at rest_phase_s and handed to the HTML
+    fallback, which must still get its reserved slice of call_deadline_s and run — not be killed by
+    the outer cap. rest_phase (0.3) < call_deadline (2.0): the hang triggers the fallback at 0.3s."""
     cfg = Config(call_deadline_s=2.0, rest_phase_s=0.3, rate_interval_s=0.0)
     svc = OlxService(cfg, db_path=":memory:")
 
@@ -274,9 +259,8 @@ def test_rest_budget_exhausted_is_not_a_block():
 
 
 async def test_slow_rest_empty_html_does_not_lie_about_blocking():
-    """REST times out -> HTML fallback runs -> fallback is also empty. The final error must
-    state the real cause (a timeout/budget), and must NOT claim HTTP 403 / 'blocked' /
-    'back off minutes' — that false diagnosis is exactly what this ticket exists to kill."""
+    """REST times out -> HTML fallback runs -> empty. The error must state the real cause (a
+    timeout/budget) and must NOT claim HTTP 403 / 'blocked' / 'back off minutes'."""
     cfg = Config(call_deadline_s=2.0, rest_phase_s=0.3, rate_interval_s=0.0)
     svc = OlxService(cfg, db_path=":memory:")
 
@@ -327,8 +311,8 @@ async def test_real_block_is_still_described_as_a_refusal():
 
 
 async def test_check_watch_budget_exhaustion_is_not_a_block():
-    """check_watch has no HTML fallback, so a slow REST surfaces as RestBudgetExhausted — an
-    OlxError (cli exit 3 / MCP ToolError), never a BlockedError. This is the §7.3 fix."""
+    """check_watch has no HTML fallback, so slow REST surfaces as RestBudgetExhausted — an OlxError
+    (cli exit 3 / MCP ToolError), never a BlockedError."""
     cfg = Config(call_deadline_s=2.0, rest_phase_s=0.3, rate_interval_s=0.0)
     svc = OlxService(cfg, db_path=":memory:")
 
@@ -348,15 +332,13 @@ async def test_check_watch_budget_exhaustion_is_not_a_block():
 
 
 # --------------------------------------------------------------------------- #
-# version symmetry: 3.10 vs 3.11+ (asyncio.TimeoutError ⊂ OSError only from 3.11)
+# version symmetry: identical deadline classification on 3.10 and 3.11+
 # --------------------------------------------------------------------------- #
 
 async def test_deadline_classification_is_version_symmetric():
-    """Executed under BOTH 3.10 and 3.14. asyncio.wait_for raises asyncio.TimeoutError; on
-    3.11+ that is a subclass of OSError, on 3.10 it is not. Our handling catches
-    asyncio.TimeoutError at the wrapper and converts it, so the observable classification is
-    IDENTICAL on both interpreters: the raw timeout never leaks as an OSError, and a call
-    deadline is OlxError (never BlockedError, which would spuriously trigger HTML fallback)."""
+    """asyncio.TimeoutError is an OSError subclass on 3.11+ but not 3.10; the wrapper catches and
+    converts it, so classification is identical on both — a raw timeout never leaks as OSError, and
+    a call deadline is OlxError (never BlockedError)."""
     # --- chain level ---
     chain = ChainedTransport([HangRoute("curl")], cfg=Config(chain_deadline_s=0.2))
     with pytest.raises(TransportFailure) as ei:
@@ -383,15 +365,12 @@ async def test_deadline_classification_is_version_symmetric():
 
 
 # --------------------------------------------------------------------------- #
-# V3: the CLI has no call cap (call_deadline_s=None); the REST phase budget still binds
+# the CLI has no call cap (call_deadline_s=None); the REST phase budget still binds
 # --------------------------------------------------------------------------- #
 
 async def test_cli_path_has_no_call_cap():
-    """The CLI builds OlxService with call_deadline_s=None, which must mean NO cap on the logical
-    call — not a zero/hidden one. In 1.1.0 the CLI had no ceiling (worst REST path ~250-300s), so
-    silently cutting `olx search` off at 45s in 2.0.0 was a regression. A REST answer slower than
-    any real deadline must still come back with data, and the wall clock must prove we actually
-    waited rather than short-circuited a cap."""
+    """call_deadline_s=None must mean NO cap (not a hidden zero): a REST answer slower than any
+    real deadline still returns data, and the wall clock proves we actually waited."""
     svc = _svc(call_deadline_s=None, rate_interval_s=0.0)
 
     async def slow_rest(*args, **kwargs):
@@ -408,8 +387,7 @@ async def test_cli_path_has_no_call_cap():
     assert ads and ads[0].title == "t"
     assert dt >= 0.3, "returned early — a call cap is still being applied on the None path"
 
-    # Contrast makes the guard non-vacuous: the SAME slow answer does hit the wall the moment a
-    # finite cap exists, so it is the None branch (not a stub that always passes) that let it through.
+    # Contrast: the same slow call does hit a finite cap, so None (not a pass-always stub) let it through.
     capped = _svc(call_deadline_s=0.1, rate_interval_s=0.0)
     capped.rest.search = slow_rest
     try:
@@ -420,11 +398,9 @@ async def test_cli_path_has_no_call_cap():
 
 
 async def test_rest_phase_without_call_cap_is_still_bounded():
-    """None lifts only the CALL cap, never the inner rest_phase_s budget. With call_deadline_s=None
-    and a hanging REST, _rest_phase still times out at rest_phase_s and raises RestBudgetExhausted
-    (the reserve-present hand-off — with no outer cap the fallback always has the full clock after
-    it). Reaching here without None-awareness would raise TypeError on `0.3 < None`, so this also
-    pins that the arithmetic guards the None case, not just the MCP numeric case."""
+    """None lifts only the CALL cap, never the inner rest_phase_s budget: with call_deadline_s=None
+    and a hanging REST, _rest_phase still times out at rest_phase_s -> RestBudgetExhausted (the
+    reserve-present hand-off)."""
     svc = _svc(call_deadline_s=None, rest_phase_s=0.3, rate_interval_s=0.0)
 
     async def hang_rest(*args, **kwargs):
@@ -440,17 +416,12 @@ async def test_rest_phase_without_call_cap_is_still_bounded():
 
 
 # --------------------------------------------------------------------------- #
-# V3 composition: an uncapped (CLI) call must degrade to HTML exactly like a capped (MCP) one.
-# These are the behavioural guarantee the per-layer tests above do NOT cover — and they go RED
-# if _rest_phase stops treating call_deadline_s=None as reserve-present (no RestBudgetExhausted ->
-# the raw wait_for TimeoutError escapes _search/_ad instead of triggering the fallback).
+# an uncapped (CLI) call must degrade to HTML exactly like a capped (MCP) one
 # --------------------------------------------------------------------------- #
 
 async def test_search_without_call_cap_falls_back_to_html_when_rest_times_out():
-    """call_deadline_s=None (the CLI path) must NOT lose the HTML hand-off: a REST that hangs past
-    rest_phase_s still becomes RestBudgetExhausted and _search runs the fallback, returning cards
-    rather than an exception. Same outcome test_slow_rest_still_leaves_budget_for_html_fallback
-    pins for a capped MCP call — the cap must not be what makes the fallback fire."""
+    """call_deadline_s=None must not lose the HTML hand-off: REST hanging past rest_phase_s becomes
+    RestBudgetExhausted and _search runs the fallback, returning cards — not an exception."""
     svc = _svc(call_deadline_s=None, rest_phase_s=0.2, rate_interval_s=0.0)
 
     async def hang_rest(*args, **kwargs):
@@ -474,9 +445,8 @@ async def test_search_without_call_cap_falls_back_to_html_when_rest_times_out():
 
 
 async def test_ad_url_without_call_cap_falls_back_to_html():
-    """Same hand-off for `olx ad <url>` with call_deadline_s=None: the numeric id parsed out of the
-    url is fetched via REST (get_ad), it hangs, rest_phase_s expires -> RestBudgetExhausted -> _ad
-    follows the URL through the HTML fallback and returns a real AdFull, not an exception."""
+    """Same hand-off for `olx ad <url>`: REST get_ad hangs past rest_phase_s -> RestBudgetExhausted ->
+    _ad follows the URL through the HTML fallback and returns a real AdFull."""
     svc = _svc(call_deadline_s=None, rest_phase_s=0.2, rate_interval_s=0.0)
 
     async def hang_ad(*args, **kwargs):

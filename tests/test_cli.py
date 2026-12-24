@@ -1,4 +1,4 @@
-"""CLI lifecycle: OlxService is always aclose()d, exit codes stay unchanged (T-A2)."""
+"""CLI lifecycle: OlxService is always aclose()d, and exit codes stay unchanged."""
 import os
 import subprocess
 import sys
@@ -55,15 +55,13 @@ def test_cli_closes_service_on_keyboard_interrupt(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# p.3 (T-A4): --transport override + a typo becomes exit 3, never a traceback
+# the --transport override: a typo becomes exit 3, never a traceback
 # --------------------------------------------------------------------------- #
 
 def test_cli_transport_flag_unknown_name_exits_3_without_traceback(monkeypatch, capsys):
-    # The REAL OlxService is constructed (no monkeypatching of it) — build_transport
-    # validates the --transport override and raises OlxError, which cli.main turns into
-    # exit 3. Construction does no HTTP, so this needs no network. env is set to a valid
-    # chain (rather than a bare delenv) to prove the bad --transport name, not the env, is
-    # what fails; monkeypatch restores it after the run.
+    # Real OlxService: build_transport validates the name and raises, cli.main turns it into exit 3
+    # (construction does no HTTP). A valid OLX_TRANSPORT_CHAIN is set so the failure is the bad
+    # --transport name, not the env.
     monkeypatch.setenv("OLX_TRANSPORT_CHAIN", "curl,httpx,jina")
     rc = cli.main(["search", "x", "--transport", "curl,jinaa", "--db", ":memory:"])
     err = capsys.readouterr().err
@@ -92,18 +90,11 @@ def test_cli_transport_flag_overrides_env_and_builds_the_chain(monkeypatch):
     assert captured["route"] == ["httpx"]  # env override applied (env said curl,httpx,jina)
 
 
-# p.4 (T-A5 §1): the --transport override must NOT leak into a later run in the same process
+# the --transport override must NOT leak into a later run in the same process
 def test_cli_transport_flag_does_not_leak_into_next_call(monkeypatch):
-    """THE regression (T-A5). The old handler wrote os.environ["OLX_TRANSPORT_CHAIN"] and a
-    bare delenv here cannot undo that, because cli._run sets the key *during* the run and
-    Config.transport_chain reads it in its default_factory. So a SECOND cli.main() with NO
-    flag silently inherited the first call's chain instead of the documented default. A
-    console-script run is one process and never notices, but olxscraper is importable, so
-    the side effect spans the whole process.
-
-    RED before the fix: chains == [['curl','httpx'], ['curl','httpx']] (call #2 leaked).
-    GREEN after: the override is handed to OlxService as an immutable Config, env untouched.
-    """
+    """--transport must not mutate the environment: a second cli.main() with NO flag must fall back
+    to the default chain, not inherit the first call's. olxscraper is importable, so an env write
+    would span the whole process (a one-shot console run would hide it)."""
     from olxscraper.service import OlxService as RealService
 
     chains: list[list[str]] = []
@@ -129,11 +120,8 @@ def test_cli_transport_flag_does_not_leak_into_next_call(monkeypatch):
     assert chains == [["curl", "httpx"], ["curl", "httpx", "jina"]]
 
 
-# The real CLI in a child process with -W error::ResourceWarning: before T-A2 the
-# httpx keep-alive pool created by OlxService was never closed, so its sockets
-# died in gc and emitted ResourceWarning (which also lands on stderr and can
-# corrupt `olx search --json | jq` consumers). Served by a local HTTP server —
-# no OLX, no internet.
+# The real CLI in a child process under -W error::ResourceWarning, served by a local HTTP server
+# (no OLX, no internet): an unclosed httpx/sqlite resource would print a ResourceWarning and fail.
 _CLI_GATE_RUNNER = '''
 import gc, sys, threading
 from dataclasses import replace
@@ -156,10 +144,8 @@ base = "http://127.0.0.1:%d" % server.server_address[1]
 
 from olxscraper import cli
 from olxscraper.config import Config
-# real OlxService, real shared HttpxTransport — only the endpoint is local. cli._run now always
-# hands OlxService a positional Config (carrying call_deadline_s=None), so a prepended partial()
-# Config collides with it; instead force base_url/chain on whatever the CLI passes and keep its
-# other knobs, so the no-cap behaviour this test runs against stays the same as production.
+# real OlxService, only the endpoint is local. cli._run always passes a positional Config now, so
+# force base_url/chain onto whatever it hands us (keeping its other knobs, e.g. call_deadline_s=None).
 _RealService = cli.OlxService
 def _local_service(cfg=None, *, http_client=None, db_path=None):
     forced = replace(cfg or Config(), base_url=base, transport_chain=("httpx",))
@@ -185,7 +171,7 @@ def test_cli_run_leaves_no_resource_warning(tmp_path):
     assert proc.returncode == 0, proc.stderr
 
 
-# V3: the CLI must build its service with call_deadline_s=None (no MCP-style client-abort cap)
+# the CLI must build its service with call_deadline_s=None (no MCP-style client-abort cap)
 def test_cli_builds_the_service_without_a_call_cap(monkeypatch):
     """`olx …` has no ~60s client that aborts an unresponsive tool, so unlike MCP it must not
     impose a call deadline on the user. _run hands OlxService a Config with call_deadline_s=None.

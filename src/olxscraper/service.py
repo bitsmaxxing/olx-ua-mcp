@@ -28,23 +28,15 @@ def _is_transient(exc: Exception) -> bool:
 
 
 class RestBudgetExhausted(OlxError):
-    """The REST phase (both attempts + their backoff) ran out of its ``rest_phase_s`` budget
-    before OLX returned a usable response. Deliberately NOT a ``BlockedError``: it is a
-    timeout/slowness, and reusing "blocked" as a control channel produced false diagnostics
-    (e.g. the search fallback claiming "HTTP 403, back off minutes" when the cause was a
-    timeout). It is an ``OlxError``, so cli.py (exit 3) and MCP (ToolError) still handle it."""
+    """REST spent rest_phase_s with no usable response — a timeout, NOT a BlockedError (which would
+    mislabel a slow call as a refusal and trigger back-off). It's an OlxError, so cli (exit 3) and
+    MCP (ToolError) still handle it."""
 
 
 def _fallback_failed_message(exc: Exception, rest_phase_s: float) -> str:
-    """Final message when BOTH REST and the HTML fallback failed. The wording must match the
-    real cause: ``BlockedError`` -> refusal; ``RestBudgetExhausted`` -> timeout, never '403'
-    and never 'blocked'/'back off minutes'."""
+    """Message when both REST and the HTML fallback failed: BlockedError -> refusal, else timeout."""
     if isinstance(exc, BlockedError):
-        # Every BlockedError that reaches here comes from _rest_phase, and rest.py / html.py
-        # only ever build a BlockedError alongside a concrete status (TransportFailure status
-        # in 401/403/429, or the HTTP-status raise). "status is None" is therefore
-        # unreachable — the old `else "an unreported"` was dead code in a user-facing string,
-        # so it is gone rather than left untested (T-A4).
+        # BlockedError reaches here only with a concrete status (rest.py/html.py always set one).
         return (
             f"OLX refused the API (HTTP {exc.status}, likely a temporary rate-limit) and the "
             "HTML fallback found no cards. Back off and retry later (minutes, not seconds)."
@@ -62,14 +54,11 @@ class OlxService:
         self.cfg = cfg or Config()
         self.store = Store(db_path if db_path is not None else _DEFAULT_DB)
         self.limiter = RateLimiter(self.cfg.rate_interval_s)
-        # 2 attempts, not the default 4: with a 3-route chain the retry layer was the
-        # biggest request multiplier (4 x 3 = 12 REST requests per logical call before the
-        # HTML fallback). 2 x 3 + 2 = 8 requests worst case (T-A3).
+        # 2 attempts (not the default 4): with a 3-route chain that caps REST at 2x3 + 2 HTML = 8
+        # requests per logical call, the worst case OLX sees.
         self.retry = RetryTransport(max_attempts=2, is_transient=_is_transient)
         if http_client is None:
-            # one httpx connection pool and one rate limiter shared by both chains:
-            # a chain may fire several requests per logical call, and each hop is a
-            # request OLX sees.
+            # One shared httpx pool + rate limiter for both chains: every hop is a real request.
             self.http_route = HttpxTransport(self.cfg)
             self.rest = RestClient(self.cfg, limiter=self.limiter, transport=build_transport(
                 self.cfg, before_route=self.limiter.acquire, http_route=self.http_route))
@@ -84,18 +73,13 @@ class OlxService:
         self._closed = False
 
     async def aclose(self) -> None:
-        """Release everything the service owns: the shared httpx pool, the rest/html
-        backends (each closes only transport chains it created itself), and the
-        SQLite connection. Idempotent — a ChainedTransport.aclose() may already have
-        closed the shared route, and CLI/MCP shutdown may call this more than once."""
+        """Release the httpx pool, the backends' own chains, and sqlite. Idempotent — a route may
+        already be closed and shutdown may call this more than once."""
         if self._closed:
             return
         self._closed = True
-        # store.close() goes in finally: _closed is already True, so if a route close()
-        # raised we must NOT leak the sqlite connection — a second aclose() early-returns
-        # and would otherwise never reach store.close(). No suppress() around the steps:
-        # swallowing them would hide real bugs (the caller sees the first failure; the
-        # database is still guaranteed to close).
+        # store.close() in finally: even if a route close() raised, the sqlite conn must not leak
+        # (a second aclose() early-returns and would never reach it).
         try:
             if self.http_route is not None:
                 await self.http_route.aclose()
@@ -105,33 +89,19 @@ class OlxService:
             self.store.close()
 
     def _ensure_open(self) -> None:
-        """Refuse use after shutdown. Every public entry point starts with this so a
-        closed service raises OlxError — which cli.py (exit 3) and mcp_server (_guard)
-        already translate — instead of a raw sqlite3.ProgrammingError that escapes both.
-        (P1: after aclose(), list_watches/check_watch/add_watch crashed on a closed
-        connection regardless of the transport chain; on the default curl,httpx,jina
-        chain search() would even go to the network via curl before dying at store.)"""
+        """Refuse use after shutdown with an OlxError (cli/MCP already translate it), instead of a
+        raw sqlite3.ProgrammingError that escapes both."""
         if self._closed:
             raise OlxError("OlxService is closed (server shutting down); reconnect and retry")
 
     # ---- time budget ----------------------------------------------------
     async def _within_deadline(self, what: str, func: Callable[..., Awaitable], /,
                                *args, **kwargs):
-        """Bound one whole logical call — route-chain retries AND the HTML fallback — by
-        ``cfg.call_deadline_s`` so the facade always returns (data or ``OlxError``) well
-        inside the ~60s most MCP clients abort an unresponsive tool at.
-
-        ``asyncio.wait_for`` raises ``asyncio.TimeoutError``, which on Python 3.11+ is a
-        subclass of ``OSError`` (it is NOT on 3.10). We catch it via the ``asyncio`` name so
-        the behaviour is identical across the CI matrix, and convert to ``OlxError`` — the
-        type both ``cli.py`` (exit 3) and ``mcp_server`` (``ToolError``) already handle. We
-        deliberately do NOT raise ``BlockedError``: a slow call is not a block and must not
-        trigger the HTML fallback. ``asyncio.CancelledError`` is a ``BaseException`` and is
-        left to propagate untouched (a client-side cancel still tears down the curl child)."""
+        """Bound one whole logical call (REST retries + HTML fallback) by call_deadline_s, inside
+        the ~60 s an MCP client aborts an unresponsive tool. A timeout becomes OlxError, not
+        BlockedError (which would wrongly trigger the fallback). call_deadline_s=None = no cap: the
+        CLI (cli._run) has no client-abort ceiling, so let a slow-but-working call finish."""
         if self.cfg.call_deadline_s is None:
-            # No cap: the CLI path (olx search/ad/...) has no MCP-style ~60s client abort, so
-            # cutting the call off here would only shorten the worst case below what 1.1.0 gave.
-            # Let the inner phases bound themselves and run to completion instead.
             return await func(*args, **kwargs)
         try:
             return await asyncio.wait_for(func(*args, **kwargs), self.cfg.call_deadline_s)
@@ -142,33 +112,17 @@ class OlxService:
             ) from exc
 
     async def _rest_phase(self, what: str, fn: Callable[..., Awaitable], /, *args):
-        """Bound the REST retry loop (both attempts + their backoff) by ``rest_phase_s`` so
-        slow-but-transient REST cannot starve the HTML fallback. The outer ``_within_deadline``
-        already caps the whole call at ``call_deadline_s``; giving REST at most ``rest_phase_s``
-        of it leaves ``call_deadline_s - rest_phase_s`` guaranteed for the fallback (invariants
-        asserted in tests/test_budgets.py). The budget is ``min(rest_phase_s, call_deadline_s)``
-        — never more than the call allows. When ``call_deadline_s is None`` (the uncapped CLI
-        path) there is no outer cap to fit under, so the budget is simply ``rest_phase_s``.
-
-        On expiry we raise ``RestBudgetExhausted`` *only when a reserve exists* (rest_phase_s
-        < call_deadline_s): the REST phase could not deliver, and callers that have an HTML
-        path treat it as a fallback trigger. It is NOT a ``BlockedError`` — the cause is a
-        timeout, not a refusal, and the message stays neutral (no promise of a fallback,
-        because not every caller has one). With no reserve (call_deadline_s <= rest_phase_s)
-        the phase IS the whole call, so we re-raise the timeout and let ``_within_deadline``
-        produce the plain ``OlxError`` a hung call deserves. A ``None`` call_deadline_s counts
-        as reserve-present: with no outer cap the fallback is not squeezed, so the hand-off is
-        still the right signal. Caught via ``asyncio`` so it is
-        identical on 3.10 and 3.11+ (TimeoutError is an OSError subclass there);
-        ``CancelledError`` is never caught."""
+        """Bound the REST retry loop by rest_phase_s so slow REST can't starve the HTML fallback.
+        budget = min(rest_phase_s, call_deadline_s) — never more than the call allows; with
+        call_deadline_s=None there is no outer cap, so budget = rest_phase_s. On timeout raise
+        RestBudgetExhausted only if a reserve exists (rest_phase_s < call_deadline_s, or None —
+        no cap means the fallback still has the whole clock); else re-raise as the call OlxError."""
         budget = (self.cfg.rest_phase_s if self.cfg.call_deadline_s is None
                   else min(self.cfg.rest_phase_s, self.cfg.call_deadline_s))
         try:
             return await asyncio.wait_for(self.retry.run(fn, *args), budget)
         except asyncio.TimeoutError as exc:
-            # ``None`` call_deadline_s (the CLI path) still HAS a reserve: with no outer cap the
-            # HTML fallback always gets the full wall clock after rest_phase_s expires, so a spent
-            # REST phase must still hand off via RestBudgetExhausted exactly as it does on MCP.
+            # None => reserve-present: with no outer cap the fallback still gets its whole clock.
             reserve = (True if self.cfg.call_deadline_s is None
                        else self.cfg.rest_phase_s < self.cfg.call_deadline_s)
             if reserve:
@@ -184,7 +138,7 @@ class OlxService:
 
     async def search(self, filters: SearchFilters, max_ads: int | None = None,
                      *, use_cache: bool = True) -> list[AdSummary]:
-        self._ensure_open()  # refuse before any network/store work (P1)
+        self._ensure_open()
         return await self._within_deadline(
             "search", self._search, filters, max_ads, use_cache=use_cache)
 
@@ -210,7 +164,7 @@ class OlxService:
         return ads
 
     async def ad(self, id_or_url: str | int) -> AdFull:
-        self._ensure_open()  # refuse before any network/store work (P1)
+        self._ensure_open()
         return await self._within_deadline("ad", self._ad, id_or_url)
 
     async def _ad(self, id_or_url: str | int) -> AdFull:
@@ -226,8 +180,7 @@ class OlxService:
             except NotFoundError:
                 raise
             except (BlockedError, RestBudgetExhausted):
-                # URL input has an HTML path; numeric id does not, so the neutral
-                # RestBudgetExhausted / real BlockedError surfaces unchanged (both OlxError).
+                # Only a URL has an HTML path; a bare numeric id re-raises (both are OlxError).
                 if s.startswith("http"):
                     return await self.html.get_ad_by_url(s)
                 raise
@@ -236,7 +189,7 @@ class OlxService:
         raise OlxError(f"cannot parse ad id from {s!r}")
 
     async def categories(self) -> list[Category]:
-        self._ensure_open()  # refuse before any network/store work (P1)
+        self._ensure_open()
         return await self._within_deadline("categories", self._categories)
 
     async def _categories(self) -> list[Category]:
@@ -248,21 +201,19 @@ class OlxService:
         return cats
 
     # ---- watches --------------------------------------------------------
-    # add_watch/list_watches are synchronous, local-only SQLite (no HTTP) — deliberately
-    # NOT wrapped in _within_deadline: asyncio.wait_for cannot interrupt a sync call, so a
-    # deadline there would be an illusion. A blocked disk would surface as an sqlite error,
-    # not a slow network we can cap.
+    # add_watch/list_watches are sync, local-only SQLite (no HTTP), so NOT in _within_deadline:
+    # asyncio.wait_for can't interrupt a sync call — a deadline there would be an illusion.
     async def add_watch(self, name: str, filters: SearchFilters, max_ads: int = 40) -> str:
-        self._ensure_open()  # sqlite is the first operation here (P1)
+        self._ensure_open()
         self.store.add_watch(name, filters.model_dump(mode="json", exclude_none=True), max_ads)
         return f"watch '{name}' saved"
 
     def list_watches(self) -> list[dict]:
-        self._ensure_open()  # sqlite is the first operation here (P1)
+        self._ensure_open()
         return self.store.list_watches()
 
     async def check_watch(self, name: str) -> list[AdFull]:
-        self._ensure_open()  # sqlite is the first operation here (P1)
+        self._ensure_open()
         return await self._within_deadline("check_watch", self._check_watch, name)
 
     async def _check_watch(self, name: str) -> list[AdFull]:

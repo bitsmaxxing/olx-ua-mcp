@@ -25,20 +25,15 @@ async def test_tools_registered():
     names = {t.name for t in tools}
     assert names == {"olx_categories", "olx_search", "olx_ad",
                      "olx_watch_add", "olx_watch_check", "olx_watch_list"}
-    # The olx_ prefix is the published v1.1.0 contract. PR #2 stripped it for aesthetics
-    # (clients already namespace by server name: mcp__olx__olx_search), but the rename was
-    # never released and would have broken every user's tools.include / allowlist — reverted.
+    # olx_ prefix = the published v1.1.0 contract; PR #2's prefix-strip was never released and was
+    # reverted rather than break pinned allowlists (full reason in the mcp_server module docstring).
     assert all(n.startswith("olx_") for n in names), "olx_ prefix is the v1.1.0 contract"
 
 
 async def test_search_description_conditions_the_id_promise():
-    """T-A6: the old description promised `id` unconditionally, but live HTML-fallback
-    cards arrive with id=0 (OLX listing hrefs carry short codes like -ID11tKAm, not
-    numeric ids) — a model that trusts the description calls ad(id="0") and gets a
-    ToolError instead of following the perfectly good url. Pin the contract, not one
-    phrasing: some sentence of the description must pair the `id` mention with a
-    caveat (the fallback / the literal 0) AND point at `url`. Reverting to the
-    unconditional text leaves no such sentence and turns this red."""
+    """The olx_search description must not promise `id` unconditionally: on the HTML fallback id is
+    0, so some sentence must caveat that (fallback / literal 0) and steer the model to `url`. This
+    pins the contract, not one phrasing — reverting to unconditional text turns it red."""
     tools = {t.name: t for t in await mcp_server.mcp.list_tools()}
     desc = (tools["olx_search"].description or "").lower()
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", desc) if s.strip()]
@@ -79,12 +74,11 @@ async def test_watch_add_check_roundtrip(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# lifecycle: the lifespan hook closes the singleton at server shutdown (T-A2)
+# lifecycle: the lifespan hook closes the singleton at server shutdown
 # --------------------------------------------------------------------------- #
 
 async def test_lifespan_closes_the_service_singleton(monkeypatch):
-    """Direct unit on the hook the SDK drives via Server(lifespan=...) around
-    run_stdio_async. A live singleton must be aclose()d when the server stops."""
+    """A live singleton must be aclose()d when the server stops."""
     closes: list[int] = []
 
     class FakeService:
@@ -98,21 +92,20 @@ async def test_lifespan_closes_the_service_singleton(monkeypatch):
 
 
 async def test_lifespan_without_a_singleton_is_silent(monkeypatch):
-    """Server stopped before any tool call ran: _service is still None — the hook
-    must not blow up on shutdown (AttributeError would kill an otherwise clean exit)."""
+    """_service still None on shutdown: the hook must not raise (an AttributeError would spoil a
+    clean exit)."""
     monkeypatch.setattr(mcp_server, "_service", None)
     async with mcp_server._lifespan(mcp_server.mcp):
         pass
 
 
 # --------------------------------------------------------------------------- #
-# P3: olx_watch_add / olx_watch_list must translate client errors like every other tool
+# olx_watch_add / olx_watch_list must translate client errors like every other tool
 # --------------------------------------------------------------------------- #
 
 async def test_watch_tools_on_a_closed_service_return_tool_error(monkeypatch):
-    """olx_watch_add and olx_watch_list were the only tools NOT wrapped in _guard(), so a closed
-    service (P1 OlxError, or a raw sqlite3.ProgrammingError pre-P1) escaped straight into
-    the MCP protocol. They must surface a ToolError, like olx_watch_check and the rest."""
+    """All watch tools wrap _guard(), so a closed service (OlxError) surfaces as ToolError rather
+    than escaping raw into the MCP protocol."""
     svc = OlxService(Config(), db_path=":memory:")
     await svc.aclose()  # closed → service().list_watches() now raises OlxError
     monkeypatch.setattr(mcp_server, "_service", svc)
@@ -123,14 +116,9 @@ async def test_watch_tools_on_a_closed_service_return_tool_error(monkeypatch):
 
 
 def test_server_import_module_exists_at_the_declared_floor():
-    """The pyproject floor ``mcp[cli]>=2.0,<3`` is pinned to the FIRST mcp release that
-    exposes ``mcp.server.mcpserver`` — the very module mcp_server.py (and this test file)
-    import at top level. mcp 1.x imports fine but has NO such submodule (verified: absent in
-    1.2.0 and 1.16.0, present in 2.0.0), so a 1.x resolve means ImportError the moment the
-    server starts — and the suite never notices because it runs on an already-resolved 2.x.
-    This does not replace the floor; it makes the floor↔import coupling visible: if a future
-    mcp moves the module again, the import here breaks loudly instead of silently shipping a
-    dead floor. Keep them in sync."""
+    """The mcp[cli]>=2.0,<3 floor matches the FIRST mcp exposing mcp.server.mcpserver, the module
+    this file imports at top level. mcp 1.x imports fine but lacks it, so a 1.x resolve means
+    ImportError at server start — this keeps the floor↔import coupling visible."""
     import importlib
 
     mod = importlib.import_module("mcp.server.mcpserver")

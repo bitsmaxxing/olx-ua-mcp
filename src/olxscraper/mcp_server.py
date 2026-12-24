@@ -1,10 +1,7 @@
 """MCP server exposing OLX tools (stdio). mcp SDK 2.x (MCPServer).
 
-Tool names keep the ``olx_`` prefix deliberately: they are the contract published in 1.1.0,
-and PR #2 dropped the prefix so clients would read ``mcp__olx__search`` — reverted, because
-the rename was never released and it would break every user's ``tools.include`` / allowlist.
-``mcp__olx__olx_search`` says "olx" twice, but that cosmetic doubling is not worth silently
-breaking downstream allowlists over.
+Tool names keep the ``olx_`` prefix: it's the published 1.1.0 contract, so the PR #2 rename that
+dropped it (never released) was reverted rather than silently break users' tools.include/allowlists.
 
 Never print() to stdout here — stdout is the protocol channel; logs go to stderr.
 """
@@ -40,10 +37,7 @@ logging.basicConfig(format="%(levelname)s %(name)s: %(message)s")  # -> stderr
 
 @asynccontextmanager
 async def _lifespan(app):
-    """Shutdown hook the SDK runs around the whole server loop (MCPServer ->
-    lifespan_wrapper -> Server(lifespan=...) -> run_stdio_async), so it fires on
-    every stdio stop and releases the service's httpx pool + sqlite. Remember:
-    nothing may be printed here — stdout is the protocol channel."""
+    """Release the service's httpx pool + sqlite when the server stops."""
     yield
     if _service is not None:
         await _service.aclose()
