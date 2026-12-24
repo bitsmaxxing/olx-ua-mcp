@@ -151,14 +151,9 @@ class HtmlBackend:
                 src = img.get("src")
                 if src and src not in imgs:
                     imgs.append(src)
-        # The detail page has NO h4/p[data-testid="ad-price"] — the amount lives in a
-        # plain <h3> inside div[data-testid="ad-price-container"] (proved by
-        # tests/fixtures/html_ad_detail.html: text "37 800 грн."), which the old two
-        # selector tries never matched, so price was None even though the page paid.
-        # The container goes FIRST on purpose: h4/p[data-testid="ad-price"] match
-        # anywhere in the document, so SSR recommendation blocks or a deleted-ad page
-        # showing "similar offers" could supply some OTHER ad's price — and a wrong
-        # number is worse than None. The h4/p tries stay as fallbacks for older shapes.
+        # Container first: h4/p[data-testid="ad-price"] search the whole document, so a
+        # page with SSR recommendations could leak ANOTHER ad's price, and a wrong
+        # number is worse than None. The amount itself is a plain <h3> in the container.
         price_el = (soup.find(attrs={"data-testid": "ad-price-container"})
                     or soup.find("h4", {"data-testid": "ad-price"})
                     or soup.find("p", {"data-testid": "ad-price"}))
@@ -174,31 +169,20 @@ class HtmlBackend:
         )
 
 
-# OLX inlines emotion <style> blocks right next to the price text — in
-# tests/fixtures/html_ad_detail.html div[data-testid="ad-price-container"] wraps two
-# <style>…{font-size:var(…)}…</style> tags and only then <h3>37 800 грн.</h3>, and on
-# listing cards the CSS sits directly inside <p data-testid="ad-price">. A naive
-# el.get_text() concatenates that CSS into the label; a label containing "{" is the
-# fingerprint of that leak. beautifulsoup4 >= 4.13 hides Stylesheet strings from
-# get_text(), but the project requirement is >= 4.12, so we filter by parent tag and
-# stay safe on every version.
+# OLX inlines emotion <style> CSS inside the very same price element, and a naive
+# get_text() concatenates it: a label containing "{" is the fingerprint of that leak.
 _STYLE_TAGS = ("style", "script")
 
 
 def _safe_text(el) -> str | None:
-    """Human-readable text of an element, with <style>/<script> content dropped.
+    """Element text minus <style>/<script> and Comment/Doctype nodes.
 
-    Deliberately NOT "the first h3/h4/h5/p/span child": on listing cards the amount
-    can be a *direct* text node of <p data-testid="ad-price"> with a "Договірна" chip
-    in a trailing <span> (fixture card 5: "700 грн." + <span>Договірна</span>), so
-    preferring a child tag would silently drop the number. Joining the element's own
-    non-CSS strings keeps both the amount and the negotiable marker.
+    Joined whole, not "first h3/h4/h5/p/span child": on cards the amount is a direct
+    text node of the <p> while a "Договірна" chip sits in a trailing <span>, so
+    child-first would silently drop the number.
     """
     if el is None:
         return None
-    # isinstance filter: find_all(string=True) yields NavigableString SUBCLASSES too —
-    # Comment and Doctype. HTML comments inside a price element are as dangerous as
-    # <style>: `<!-- .x{content:'3 400'} --><h3>5 грн.</h3>` would yield value=3400.
     parts = [s.strip() for s in el.find_all(string=True)
              if s.strip() and not isinstance(s, (Comment, Doctype))
              and s.find_parent(_STYLE_TAGS) is None]
@@ -213,48 +197,25 @@ _NEGOTIABLE_WORDS = frozenset({"договірна", "торг", "безкошт
 def _parse_price(text: str | None) -> Price:
     """Parse an OLX price string ("37 800 грн.", "Договірна", "150 $") into a Price.
 
-    No decimal-separator guessing: UAH prices on OLX carry no fractional part, and
-    guessing between "," and "." risks worse damage than truncation. OLX ad pages
-    also embed an __INIT_CONFIG__ JSON blob whose per-currency "priceFormat" is the
-    precise upgrade path if a fractional price is ever seen — deliberately not done
-    here, since that blob is JS-rendered state and churns with OLX front-end deploys.
+    No decimal guessing: "1 234,56 грн." -> 1234.0 with the label kept whole — UAH
+    amounts carry no fraction and guessing "," vs "." is worse than truncating.
     """
-    # OLX separates digits and the currency word with NBSP/NARROW NBSP; collapse every
-    # run of whitespace (ASCII, NBSP \u00A0, thin \u2009, narrow \u202F, tabs) so the
-    # grouping and the label behave identically offline and live.
+    # OLX separates digits and currency with NBSP variants; normalize whitespace runs.
     label = re.sub(r"[\s\u00a0\u2009\u202f]+", " ", text or "").strip()
     if not label:
         return Price()
-    # The amount is the candidate with the most digits, not the leftmost one: a
-    # marketing label like "−5% 3 400 грн." must yield 3400, not the "5" from "5%"
-    # (ties keep the leftmost candidate — max() returns the first maximum).
-    # KNOWN TRADE-OFF: a longer NON-price number in the same element (a stray ad id,
-    # a timestamp) now WINS over the amount — "3 400 грн. 943438197" parses as
-    # 943438197.0. Not observed on archived OLX markup: 0 of the 53 price elements
-    # (52 listing cards + 1 detail container) have more than one numeric run, and the
-    # longest candidate across all of them is 5 digits.
-    # Related: _PRICE_NUM_RE (\d[\d ]*\d) is greedy about spaces, so two amounts
-    # separated by NOTHING but a space GLUE into one monster candidate —
-    # "3 400 2 900" yields 34002900.0. A currency word breaks the run, so the
-    # realistic two-amount label "3 400 грн. 2 900 грн." parses correctly as 3400.0.
-    # This glueing is NEW behaviour introduced by this fix: before it the HTML path
-    # never parsed numbers at all (Price(value=...) appeared nowhere in the file),
-    # so there was no pre-existing hazard to preserve. The only known defense is
-    # _safe_text's narrow surface — only p[data-testid="ad-price"] and
-    # div[data-testid="ad-price-container"] are ever fed here — not the regex.
-    # Kept as a documented boundary; speculative guards deliberately not added.
+    # Amount = candidate with the most digits (ties leftmost): right on badge labels
+    # ("−5% 3 400 грн." -> 3400), but a trailing longer non-price number in the same
+    # element wins too — known trade-off, guards deliberately absent.
     candidates = _PRICE_NUM_RE.findall(label)
     value = None
     if candidates:
         best = max(candidates, key=lambda c: len(c.replace(" ", "")))
         value = float(best.replace(" ", ""))
     low = label.lower().strip(" .")
-    # "договірна"/"торг" as a *substring* of a price element is always about haggling:
-    # the old exact-label rule (value is None and low in _NEGOTIABLE_WORDS) returned a
-    # confident negotiable=False on 11 of the 52 archived listing cards ("12 800 грн.
-    # Договірна", "26 000 грн. Договірна", …) and missed "Ціна: договірна" — 21% of
-    # cards lied. The equality branch stays for number-less labels (безкоштовно/free)
-    # where the whole label IS the word.
+    # Substring, not exact label: cards ship amount + chip in one element
+    # ("12 800 грн. Договірна"), so equality lied negotiable=False on a big share of
+    # them; the equality branch stays for numberless labels (безкоштовно/free).
     negotiable = ("договірна" in low or "торг" in low
                   or (value is None and low in _NEGOTIABLE_WORDS))
     if re.search(r"гривн|uah|грн", low):
