@@ -1,8 +1,7 @@
 """MCP server exposing OLX tools (stdio). mcp SDK 2.x (MCPServer).
 
-Tool names carry no ``olx_`` prefix: MCP clients namespace tools by the server name
-already (Hermes, Claude Code, Codex -> ``mcp__olx__search``), so the prefix only
-repeated the word (``mcp__olx__olx_search``).
+Tool names keep the ``olx_`` prefix: it's the published 1.1.0 contract, so the PR #2 rename that
+dropped it (never released) was reverted rather than silently break users' tools.include/allowlists.
 
 Never print() to stdout here — stdout is the protocol channel; logs go to stderr.
 """
@@ -38,10 +37,7 @@ logging.basicConfig(format="%(levelname)s %(name)s: %(message)s")  # -> stderr
 
 @asynccontextmanager
 async def _lifespan(app):
-    """Shutdown hook the SDK runs around the whole server loop (MCPServer ->
-    lifespan_wrapper -> Server(lifespan=...) -> run_stdio_async), so it fires on
-    every stdio stop and releases the service's httpx pool + sqlite. Remember:
-    nothing may be printed here — stdout is the protocol channel."""
+    """Release the service's httpx pool + sqlite when the server stops."""
     yield
     if _service is not None:
         await _service.aclose()
@@ -64,14 +60,14 @@ def service() -> OlxService:
 
 
 @mcp.tool()
-async def categories() -> list[dict]:
+async def olx_categories() -> list[dict]:
     """List top-level OLX.ua categories (id + name). Start here for category searches."""
     with _guard():
         return [c.model_dump() for c in await service().categories()]
 
 
 @mcp.tool()
-async def search(
+async def olx_search(
     query: Annotated[str | None, Field(description="Free-text search, e.g. 'lcd монітор'")] = None,
     category_id: Annotated[int | None, Field(description="OLX numeric category id")] = None,
     city_id: Annotated[int | None, Field(description="OLX numeric city id (Київ=268)")] = None,
@@ -82,7 +78,8 @@ async def search(
 ) -> list[dict]:
     """Search OLX.ua offers. Returns compact ads (id, title, price, city, url) without seller names.
 
-    On the HTML fallback, id is 0 and price.value null — follow the url; ad accepts it."""
+    On the HTML fallback, id is 0 — follow the url; ad accepts it. Prices carry both the
+    display label and a numeric value."""
     filters = SearchFilters(query=query, category_id=category_id, city_id=city_id,
                             price_from=price_from, price_to=price_to, sort=sort)
     with _guard():
@@ -93,7 +90,7 @@ async def search(
 
 
 @mcp.tool()
-async def ad(
+async def olx_ad(
     id_or_url: Annotated[str, Field(description="Numeric ad id or full OLX ad URL")],
 ) -> dict:
     """Full details of one ad: description, params, photos, delivery. Seller name is hidden.
@@ -105,7 +102,7 @@ async def ad(
 
 
 @mcp.tool()
-async def watch_add(
+async def olx_watch_add(
     name: Annotated[str, Field(min_length=1, max_length=60)],
     query: Annotated[str | None, Field(description="Search text for the saved watch")] = None,
     category_id: int | None = None,
@@ -120,8 +117,8 @@ async def watch_add(
 
 
 @mcp.tool()
-async def watch_check(
-    name: Annotated[str, Field(description="Watch name created by watch_add")],
+async def olx_watch_check(
+    name: Annotated[str, Field(description="Watch name created by olx_watch_add")],
 ) -> list[dict]:
     """Re-run a saved watch; returns ONLY ads never seen before (dedup via SQLite)."""
     with _guard():
@@ -130,7 +127,7 @@ async def watch_check(
 
 
 @mcp.tool()
-async def watch_list() -> list[dict]:
+async def olx_watch_list() -> list[dict]:
     """List saved watches with their filters and last check time."""
     with _guard():
         return service().list_watches()

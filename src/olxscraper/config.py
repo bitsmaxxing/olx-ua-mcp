@@ -6,9 +6,7 @@ DEFAULT_TRANSPORT_CHAIN = ("curl", "httpx", "jina")
 
 
 def parse_transport_chain(raw: str) -> tuple[str, ...]:
-    """Normalise a comma-separated transport list ("curl, httpx") into a tuple of
-    lowercased names, dropping blanks. Shared by the env path (_chain_from_env) and the
-    CLI --transport override so both accept exactly the same syntax."""
+    """Normalise a comma-separated transport list ("curl, httpx") into lowercased, non-empty names."""
     return tuple(part.strip().lower() for part in raw.split(",") if part.strip())
 
 
@@ -31,53 +29,23 @@ class Config:
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36"
     )
-    # Time budgets. These replace the old single timeout_s, which conflated "one hop",
-    # "one chain pass" and "one logical call". Split out so the MCP contract (a client
-    # kills an unknown tool at ~60s) can be guaranteed while OLX's own endpoints stay fast.
-    #
-    # THE RULE (learned the hard way): a *_deadline_s is an ABSOLUTE budget for a span,
-    # NOT a fresh timeout handed to each attempt. Two consequences encoded below, and both
-    # are asserted as TESTS in tests/test_budgets.py so nobody re-ships the old mistake:
-    #   * chain_deadline_s >= transport_hop_timeout_s*2 + jina_hop_timeout_s — otherwise a
-    #     slow first hop starves a later route before it ever gets its own hop budget;
-    #   * call_deadline_s - rest_phase_s >= transport_hop_timeout_s*2 — every reserve we
-    #     advertise (here: the HTML fallback) must have a real chance to run, or it is
-    #     dead code.
-    # Real OLX failure mode is FAST (measured 2026-12: /api/v1/offers 0.9s, listing 2.9s,
-    # even a 403 lands in ~1s); slow timeouts are a rare tail — so retry/backoff must not
-    # eat the budget we reserved for the fallback.
-    #   transport_hop_timeout_s — curl --max-time and the httpx client for ONE OLX request:
-    #     ~2x the worst measured OLX/curl latency (0.9 / 2.9 s).
-    #   jina_hop_timeout_s — r.jina.ai is a separate third-party reader proxy (documented
-    #     median ~7.9 s), so it needs its own, larger hop budget.
-    #   chain_deadline_s — one walk through the whole chain (curl,httpx,jina) = 5+5+12 so
-    #     no route starves on the first pass.
-    #   rest_phase_s — absolute budget for BOTH REST attempts + their backoff together. NOTE:
-    #     rest_phase_s(30) < 2*chain_deadline_s(44), so under *sustained* slowness the 2nd
-    #     attempt is truncated and we hand off to the HTML fallback on purpose — do NOT "fix"
-    #     this by raising rest_phase_s: that would starve the fallback (see the reserve test).
-    #     Real OLX failures are fast, so both attempts normally complete well inside the budget.
-    #   call_deadline_s — the ENTIRE logical call; the number MCP sees, kept under ~60s.
-    #     45 - rest_phase(30) = 15 s is guaranteed to the HTML fallback.
+    # Time budgets, split from the old single timeout_s. A *_deadline_s is an ABSOLUTE budget for a
+    # span, not a fresh timeout per attempt; the invariants tying them together are asserted in
+    # tests/test_budgets.py and documented (defaults table + both rules) in README "Worst-case latency".
     transport_hop_timeout_s: float = 5.0
     jina_hop_timeout_s: float = 12.0
     chain_deadline_s: float = 22.0
-    rest_phase_s: float = 30.0
-    call_deadline_s: float = 45.0
-    # Redirect cap. httpx defaulted to 20 (→ up to 21 requests on ONE hop, and curl follows
-    # every redirect by default); a real OLX redirect is 1 hop, so 3 is already generous and
-    # a redirect loop degrades to the next route fast instead of looping ~20 times.
+    rest_phase_s: float = 30.0  # < 2*chain_deadline_s on purpose: slow REST hands off to the fallback
+    call_deadline_s: float | None = 45.0  # None = no cap; the 45 s ceiling is an MCP contract, not the CLI's
+    # httpx defaulted to 20 redirects and curl follows without limit; a real OLX redirect is 1 hop,
+    # so 3 is generous and a redirect loop degrades to the next route fast.
     max_redirects: int = 3
-    # HTTP routes in order of preference (see backends/transport.py): "curl" shells
-    # out to system curl (the stack OLX accepts on datacenter IPs), "httpx" is the
-    # plain client (fine on a residential IP), "jina" retries through the r.jina.ai
-    # reader proxy — a different egress IP, but the URL leaves your machine, so it
-    # is last by default. Env: OLX_TRANSPORT_CHAIN=curl,httpx,jina | httpx.
+    # Route order: curl (the stack OLX accepts on datacenter IPs), httpx (plain client), jina
+    # (r.jina.ai proxy — last, because it hands the URL to a third party). Env: OLX_TRANSPORT_CHAIN.
     transport_chain: tuple[str, ...] = field(default_factory=_chain_from_env)
     curl_path: str = "curl"
-    # curl's own UA is what passes OLX's filter; a browser UA off curl's TLS stack is
-    # 403'd on /api/v1/offers/<id> (verified 2026-12). Set only if OLX starts refusing
-    # curl's default UA too. Env: OLX_CURL_USER_AGENT.
+    # curl's own UA passes OLX's filter; a browser UA off curl's TLS stack gets 403. Unset = curl's
+    # default UA. Env: OLX_CURL_USER_AGENT.
     curl_user_agent: str | None = field(
         default_factory=lambda: os.environ.get("OLX_CURL_USER_AGENT") or None
     )

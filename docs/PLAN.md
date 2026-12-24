@@ -20,8 +20,11 @@ exception taxonomy) → T-A2 (lifecycle) → T-A3 (time budgets; the post-review
 
 What changed in behaviour:
 
-- **PR #2** — tools are `categories|search|ad|watch_add|watch_check|watch_list`; clients now
-  address `mcp__olx__search`. Breaking for allowlists that pinned `olx_*` → major version.
+- **PR #2 — REVERTED (never shipped)**: it renamed the tools to `categories|search|ad|…`, but
+  the tools stay `olx_categories|olx_search|olx_ad|olx_watch_add|olx_watch_check|olx_watch_list`.
+  The last tag (v1.1.0) predates the rename, so nothing downstream had the new names, yet dropping
+  the prefix would break every user's `tools.include` / allowlist that pinned the published `olx_*`
+  names — the `olx_` prefix is the contract. **Do NOT "clean up" the prefix again.**
 - **T-A1** — redirects are followed (curl `-L`, httpx `follow_redirects`) and a bare 3xx now
   counts as a route failure, so a trailing-slash-less listing URL (a 301 + empty body) no
   longer reads as an empty page.
@@ -75,8 +78,8 @@ Open list after the release:
       "url-only" in the model so nobody mistakes 0 for an id. The ad page itself does yield the id
       (`olx ad "<short-code url>"` → `id=937999758`, live 2026-12-21; `_extract_ad_id` already reads
       it from the footer, and the archived detail fixture pins it in a test).
-- [ ] **P1 — the highest-priority known fallback defect: the fallback detail loses the price.**
-      `parse_ad` reads `h4[data-testid=ad-price]`, then `p[data-testid=ad-price]`, but a detail page
+- [x] **P1 — closed (fix(html)):** parse_ad now also matches div[data-testid="ad-price-container"], and _parse_price() fills value/currency/negotiable from the label for both the detail and the cards (Price(value=...) never existed in html.py before). Proven by tests/test_html.py::test_ad_detail_price_from_the_fixture and ::test_listing_cards_carry_numeric_price (RED on the archived fixtures before the fix) and re-checked live 2026-12-23 (olx ad …IDXiXzd.html → value=459.0 currency=UAH).
+      Original defect (now fixed): `parse_ad` read `h4[data-testid=ad-price]`, then `p[data-testid=ad-price]`, but a detail page
       carries no `data-testid="ad-price"` at all (0 occurrences in the archived
       `tests/fixtures/html_ad_detail.html`, vs 52 on the archived listing page) — so it returns
       `price.label = None` / `price.value = None` **offline, on the fixture**: this is a selector

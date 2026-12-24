@@ -6,12 +6,13 @@
 
 OLX.ua offers client for your AI agent: **MCP server**, **CLI** and **Python library**.
 
-MCP tools: `categories` · `search` · `ad` · `watch_add` · `watch_check` · `watch_list`
-(no `olx_` prefix — clients already namespace tools by server name: `mcp__olx__search`).
+MCP tools: `olx_categories` · `olx_search` · `olx_ad` · `olx_watch_add` · `olx_watch_check` ·
+`olx_watch_list` — the `olx_` prefix is the published v1.1.0 contract, so in clients the tools
+read as `mcp__olx__olx_search`.
 Primary backend is OLX's internal mobile REST API — one request per page of 40 ads, so a search of
 up to 40 ads costs one call (the hard cap is 100). The HTML parser is the resilience fallback and
-it is weaker by construction: a fallback card has no numeric ad id, and neither a card nor a detail
-page has a numeric price (see *Status / limitations*).
+it is weaker by construction: a fallback card has no numeric ad id, though both a card's and a
+fallback detail's `price` carry a numeric `value` alongside the display `label` (see *Status / limitations*).
 **No seller phones are ever fetched.**
 
 ## Quick start: add to your AI agent
@@ -80,7 +81,7 @@ mcp_servers:
     args: ["olx-ua-mcp"]
     enabled: true
     tools:
-      include: [categories, search, ad, watch_add, watch_check, watch_list]
+      include: [olx_categories, olx_search, olx_ad, olx_watch_add, olx_watch_check, olx_watch_list]
 ```
 
 Or add it from the shell (`--args` must come last), then pick the tools interactively:
@@ -97,7 +98,7 @@ Then just ask your agent:
 > *Find LCD monitors under 5000 грн in Kyiv, newest first.*
 > *Add a watch for "rtx 3060" in Lviv and tell me when something new appears.*
 
-Watch dedup is persistent: `watch_check` returns only never-seen ads (local SQLite,
+Watch dedup is persistent: `olx_watch_check` returns only never-seen ads (local SQLite,
 `~/.local/share/olx-mcp/`).
 
 ## Use it as a CLI
@@ -121,24 +122,13 @@ The library reads exactly three environment variables, all of them when a `Confi
 
 ## Breaking changes in 2.0.0
 
-### MCP tool names: the `olx_` prefix is gone
+### MCP tool names: unchanged from 1.1.0
 
-| 1.1.0 | 2.0.0 |
-|---|---|
-| `olx_categories` | `categories` |
-| `olx_search` | `search` |
-| `olx_ad` | `ad` |
-| `olx_watch_add` | `watch_add` |
-| `olx_watch_check` | `watch_check` |
-| `olx_watch_list` | `watch_list` |
-
-MCP clients already namespace tools by server name, so the old names said "olx" twice:
-`mcp__olx__olx_search` is now `mcp__olx__search`. The CLI (`olx search …`) is unchanged.
-
-**If your client pins tool names in an allowlist, edit it** — Hermes `tools.include`,
-Claude Code / Codex permission entries `mcp__olx__<tool>`. An allowlist entry that names a
-tool the server does not publish produces no error: the tool simply never shows up. After
-renaming, reload the server (`/reload mcp` in Hermes, restart elsewhere).
+The MCP tool names did **not** change in 2.0.0 relative to 1.1.0 — they are still
+`olx_categories` · `olx_search` · `olx_ad` · `olx_watch_add` · `olx_watch_check` ·
+`olx_watch_list` — so no allowlist or `tools.include` edits are needed. (An unreleased branch
+briefly stripped the `olx_` prefix, but that rename was never published and has been reverted
+because it would have broken pinned allowlists; see `docs/PLAN.md`, Phase 10.)
 
 ### `Config.timeout_s` is removed
 
@@ -187,7 +177,7 @@ redirect inside a fetch is a real request on top, capped by `max_redirects`.
   default chain went to the network *before* dying in SQLite.
 - New `RestBudgetExhausted(OlxError)`: the REST phase spent `rest_phase_s` without a usable
   answer. It is deliberately **not** a `BlockedError` — a timeout must not be reported as a
-  block — and for calls that have a fallback (`search`, `ad <url>`) it is the fallback trigger.
+  block — and for calls that have a fallback (`olx_search`, `olx_ad <url>`) it is the fallback trigger.
 - Failure text now matches the cause: a timeout says "did not answer the API within the 30s
   REST time budget … retry shortly", a real refusal says "OLX refused the API (HTTP 429,
   likely a temporary rate-limit) … back off". Previously any fallback failure could be
@@ -204,13 +194,21 @@ Breaking for anyone who imported it; there is no replacement constant.
 
 ### Worst-case latency
 
-Every tool call that goes to the network — `search`, `ad`, `categories`, `watch_check` — returns
-within `call_deadline_s` (45 s), with data or with an `OlxError`: inside the ~60 s at which typical
-MCP clients abort an unresponsive tool, and with no unbounded hang (the "429 everywhere" search used
-to run ~290 s). Typical calls are still fast; only the pathological case is capped. The two
-local-only tools, `watch_add` and `watch_list`, are uncapped by design, not by oversight: they are a
-synchronous SQLite call and `asyncio.wait_for` cannot interrupt one, so a deadline there would be an
-illusion — a wedged disk surfaces as an SQLite error instead.
+Every network tool call — `olx_search`, `olx_ad`, `olx_categories`, `olx_watch_check` — is bounded
+end to end. Over **MCP** that bound is `call_deadline_s` (45 s): the call returns with data or an
+`OlxError` inside the ~60 s at which typical MCP clients abort an unresponsive tool, with no
+unbounded hang (the "429 everywhere" search used to run ~290 s). Typical calls are still fast; only
+the pathological case is capped.
+
+The **CLI** has no client-abort contract to satisfy, so it does not use the 45 s ceiling — but that
+is *not* "unbounded": a spent REST phase still hands off to the HTML fallback at `rest_phase_s`
+(30 s), and each fallback fetch is bounded by `chain_deadline_s` (22 s), so the worst case for
+`olx search` / `olx ad <url>` is ~52–55 s — still far below the ~290 s the pre-budget 1.1.0 path
+could reach.
+
+The two local-only tools, `olx_watch_add` and `olx_watch_list`, are uncapped by design, not by
+oversight: they are a synchronous SQLite call and `asyncio.wait_for` cannot interrupt one, so a
+deadline there would be an illusion — a wedged disk surfaces as an SQLite error instead.
 
 ## How requests are made (transport chain)
 
@@ -222,7 +220,7 @@ From a datacenter host the very same `GET /api/v1/offers` answers **200** to sys
 403 on `/api/v1/offers/<id>` (200 with curl's own UA). Falling back to the HTML parser in that
 situation still yields a usable card — title, `url`, price label — but a degraded one: its `id` is
 **0** (live OLX listing links carry short codes such as `-ID11tKAm.html`, which are not numerically
-decodable), `price.value` stays `None` (display label only), and the `city` field holds OLX's
+decodable), while `price` carries both the display `label` and a numeric `value`/`currency`, and the `city` field holds OLX's
 combined *location-date* text. So the REST call itself has to go through a transport that works.
 Routes are tried in order:
 
@@ -339,10 +337,10 @@ src/olxscraper/
   numeric id has no HTML path, so it raises instead. A fallback **card** carries the right `url`,
   title and price label but its `id` is `0`, because live OLX listing links use short codes
   (`…-ID11tKAm.html`) that are not numerically decodable — after a fallback, follow the `url`
-  instead of passing an id to `ad`. The ad *page* does recover the real numeric id from its footer
-  (re-checked on a live ad 2026-12-21: `id=937999758`). Known defect (P1, `docs/PLAN.md`): a fallback
-  **detail** yields no price — `parse_ad` looks for `data-testid="ad-price"`, which no detail capture
-  has; the amount is a plain `<h3>` inside `ad-price-container`.
+  instead of passing an id to `olx_ad`. The ad *page* does recover the real numeric id from its footer
+  (re-checked on a live ad 2026-12-21: `id=937999758`). Fixed: the fallback detail reads
+  `div[data-testid="ad-price-container"]` and yields `label` + numeric `value` (test:
+  `tests/test_html.py::test_ad_detail_price_from_the_fixture`).
 - Fallback cards are never written to SQLite and `check_watch` has no HTML fallback at all, so a
   degraded listing cannot poison watch dedup — a blocked `check_watch` fails outright instead.
 - The category catalog is **not** a fallback at all: `/api/v1/categories` is dead (answers
@@ -350,4 +348,4 @@ src/olxscraper/
   parsed out of the home page's top menu (`home-categories-menu-row`), promo links skipped — 16 of
   them in the archived capture the parser is tested against.
 - Sub-category browse exists in **neither** backend: pick a top-level `category_id` and filter it
-  with `search`. The set is OLX's home menu, so it moves when OLX moves it.
+  with `olx_search`. The set is OLX's home menu, so it moves when OLX moves it.

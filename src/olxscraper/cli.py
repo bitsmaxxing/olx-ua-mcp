@@ -24,28 +24,21 @@ def _print_ads(ads, as_json: bool) -> None:
 
 
 async def _run(args) -> int:
+    # --transport beats OLX_TRANSPORT_CHAIN for this command only, as an immutable Config (not
+    # os.environ, which would leak into later cli.main() calls in-process). With no flag Config()
+    # still reads the env, so OLX_TRANSPORT_CHAIN applies.
+    cfg = Config()
     transport = getattr(args, "transport", None)
     if transport:
-        # --transport beats OLX_TRANSPORT_CHAIN for THIS command only. Hand the override to
-        # OlxService as an immutable Config rather than writing os.environ: olxscraper is an
-        # importable module, so an env write leaks into every later cli.main() in the same
-        # process (Config.transport_chain reads that env in its default_factory, and both
-        # build_transport calls consume it). Name validation stays where it is — in
-        # build_transport, which raises OlxError and main() turns into exit 3.
-        cfg = replace(Config(), transport_chain=parse_transport_chain(transport))
-        svc = OlxService(cfg, db_path=args.db)
-    else:
-        # No flag: let OlxService build Config() itself so OLX_TRANSPORT_CHAIN still applies.
-        svc = OlxService(db_path=args.db)
+        cfg = replace(cfg, transport_chain=parse_transport_chain(transport))
+    # CLI passes call_deadline_s=None: the 45 s cap is an MCP contract (client aborts ~60 s); the
+    # CLI has no such ceiling, so a slow-but-working call must finish rather than be cut off.
+    svc = OlxService(replace(cfg, call_deadline_s=None), db_path=args.db)
     try:
         return await _dispatch(svc, args)
     finally:
-        # Closes the shared httpx pool + sqlite on success, on OlxError (exit 3) and on
-        # Ctrl+C (exit 130) alike. In practice the ResourceWarning this gate catches is the
-        # leaked *sqlite* connection (an unclosed keep-alive httpx pool is exercised by the
-        # service lifecycle tests in tests/test_service.py, not by the CLI); without this
-        # finally, a closed-by-gc sqlite connection prints a ResourceWarning to stderr next
-        # to --json output.
+        # Always release the httpx pool + sqlite — on success, OlxError (exit 3) and Ctrl+C alike;
+        # without this a gc'd sqlite connection prints a ResourceWarning next to --json output.
         await svc.aclose()
 
 
