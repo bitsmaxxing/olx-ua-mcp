@@ -9,6 +9,7 @@ Never print() to stdout here — stdout is the protocol channel; logs go to stde
 from __future__ import annotations
 
 import logging
+from contextlib import asynccontextmanager
 from typing import Annotated
 
 from mcp.server.mcpserver import MCPServer
@@ -34,9 +35,22 @@ def _guard():
 
 logging.basicConfig(format="%(levelname)s %(name)s: %(message)s")  # -> stderr
 
+
+@asynccontextmanager
+async def _lifespan(app):
+    """Shutdown hook the SDK runs around the whole server loop (MCPServer ->
+    lifespan_wrapper -> Server(lifespan=...) -> run_stdio_async), so it fires on
+    every stdio stop and releases the service's httpx pool + sqlite. Remember:
+    nothing may be printed here — stdout is the protocol channel."""
+    yield
+    if _service is not None:
+        await _service.aclose()
+
+
 mcp = MCPServer(
     "olx",
     instructions="OLX.ua marketplace: search offers, inspect one ad, monitor saved watches.",
+    lifespan=_lifespan,
 )
 
 _service: OlxService | None = None
@@ -66,7 +80,9 @@ async def search(
     sort: Annotated[str | None, Field(description="'created_time:desc' or 'relevance:desc'")] = None,
     limit: Annotated[int, Field(ge=1, le=100, description="Max ads to return")] = 20,
 ) -> list[dict]:
-    """Search OLX.ua offers. Returns compact ads (id, title, price, city, url) without seller names."""
+    """Search OLX.ua offers. Returns compact ads (id, title, price, city, url) without seller names.
+
+    On the HTML fallback, id is 0 and price.value null — follow the url; ad accepts it."""
     filters = SearchFilters(query=query, category_id=category_id, city_id=city_id,
                             price_from=price_from, price_to=price_to, sort=sort)
     with _guard():
@@ -80,7 +96,9 @@ async def search(
 async def ad(
     id_or_url: Annotated[str, Field(description="Numeric ad id or full OLX ad URL")],
 ) -> dict:
-    """Full details of one ad: description, params, photos, delivery. Seller name is hidden."""
+    """Full details of one ad: description, params, photos, delivery. Seller name is hidden.
+
+    If a card's id is 0, pass its url — the real id is recovered."""
     with _guard():
         ad = await service().ad(id_or_url)
     return ad.model_dump(mode="json", exclude={"seller"})
@@ -97,7 +115,8 @@ async def watch_add(
 ) -> str:
     """Save a search as a persistent watch (SQLite) for later new-ads checks."""
     filters = SearchFilters(query=query, category_id=category_id, city_id=city_id, price_to=price_to)
-    return await service().add_watch(name, filters, limit)
+    with _guard():
+        return await service().add_watch(name, filters, limit)
 
 
 @mcp.tool()
@@ -113,7 +132,8 @@ async def watch_check(
 @mcp.tool()
 async def watch_list() -> list[dict]:
     """List saved watches with their filters and last check time."""
-    return service().list_watches()
+    with _guard():
+        return service().list_watches()
 
 
 def main() -> None:

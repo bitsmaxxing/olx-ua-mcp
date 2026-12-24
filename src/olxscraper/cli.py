@@ -5,8 +5,10 @@ import argparse
 import asyncio
 import json
 import sys
+from dataclasses import replace
 
 from .backends.base import OlxError
+from .config import Config, parse_transport_chain
 from .models import SearchFilters
 from .service import OlxService
 
@@ -22,7 +24,32 @@ def _print_ads(ads, as_json: bool) -> None:
 
 
 async def _run(args) -> int:
-    svc = OlxService(db_path=args.db)
+    transport = getattr(args, "transport", None)
+    if transport:
+        # --transport beats OLX_TRANSPORT_CHAIN for THIS command only. Hand the override to
+        # OlxService as an immutable Config rather than writing os.environ: olxscraper is an
+        # importable module, so an env write leaks into every later cli.main() in the same
+        # process (Config.transport_chain reads that env in its default_factory, and both
+        # build_transport calls consume it). Name validation stays where it is — in
+        # build_transport, which raises OlxError and main() turns into exit 3.
+        cfg = replace(Config(), transport_chain=parse_transport_chain(transport))
+        svc = OlxService(cfg, db_path=args.db)
+    else:
+        # No flag: let OlxService build Config() itself so OLX_TRANSPORT_CHAIN still applies.
+        svc = OlxService(db_path=args.db)
+    try:
+        return await _dispatch(svc, args)
+    finally:
+        # Closes the shared httpx pool + sqlite on success, on OlxError (exit 3) and on
+        # Ctrl+C (exit 130) alike. In practice the ResourceWarning this gate catches is the
+        # leaked *sqlite* connection (an unclosed keep-alive httpx pool is exercised by the
+        # service lifecycle tests in tests/test_service.py, not by the CLI); without this
+        # finally, a closed-by-gc sqlite connection prints a ResourceWarning to stderr next
+        # to --json output.
+        await svc.aclose()
+
+
+async def _dispatch(svc: OlxService, args) -> int:
     if args.cmd == "categories":
         for c in await svc.categories():
             print(f"{c.id:>6}  {c.name}")
@@ -59,6 +86,9 @@ def main(argv: list[str] | None = None) -> int:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--db", default=None, help="sqlite path (default ~/.local/share/olx-mcp/olx.sqlite3)")
     common.add_argument("--json", action="store_true")
+    common.add_argument("--transport", default=None, metavar="curl,httpx,jina",
+                        help="override OLX_TRANSPORT_CHAIN for this command "
+                             "(valid: curl, httpx, jina)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("categories", parents=[common])

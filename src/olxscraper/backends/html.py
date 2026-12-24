@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment, Doctype
 
 from ..config import Config
 from ..models import AdFull, AdSummary, Category, Location, Price, SearchFilters
@@ -33,12 +33,21 @@ class HtmlBackend:
         self.cfg = cfg
         self._client = client  # httpx.AsyncClient injected (tests reuse mocks)
         self._transport = transport
+        # True only for a chain build_transport() created for us inside _get_html;
+        # an injected transport belongs to OlxService and must stay open.
+        self._owns_transport = False
+
+    async def aclose(self) -> None:
+        """Close the route chain this backend created for itself, if any."""
+        if self._transport is not None and self._owns_transport:
+            await self._transport.aclose()
 
     async def _get_html(self, url: str) -> str:
         headers = {"User-Agent": self.cfg.user_agent, "Accept-Language": self.cfg.language}
         if self._client is None and self._transport is None:
             from .transport import build_transport
             self._transport = build_transport(self.cfg, names=html_routes(self.cfg))
+            self._owns_transport = True
         if self._client is not None:
             resp = await self._client.get(url, headers=headers)
             status, text = resp.status_code, resp.text
@@ -46,7 +55,13 @@ class HtmlBackend:
             try:
                 res = await self._transport.fetch(url, None, headers)
             except TransportFailure as exc:
-                raise BlockedError(f"transport error: {exc}") from exc
+                # Mirror rest.py: only a real refusal code becomes BlockedError (with the
+                # status, so RetryTransport / the search fallback read it); a timeout or
+                # network fault (status 0 / any other) is an OlxError — NOT a false claim
+                # that "OLX blocked us". Before T-A4 every chain fault looked like a block.
+                if exc.status in (401, 403, 429):
+                    raise BlockedError(f"transport error: {exc}", status=exc.status) from exc
+                raise OlxError(f"transport error: {exc}") from exc
             status, text = res.status_code, res.text
         if status in (401, 403, 429):
             raise BlockedError(f"HTTP {status} from {url}", status=status)
@@ -105,7 +120,7 @@ class HtmlBackend:
                 id=int(m.group(1)) if m.group(1).isdigit() else _decode_slug_id(url),
                 title=h.get_text(strip=True) if h else title_el.get_text(strip=True),
                 url=url,
-                price=Price(label=price_el.get_text(strip=True) if price_el else None),
+                price=_parse_price(_safe_text(price_el)),
                 location=Location(city=(loc_el.get_text(strip=True) if loc_el else None)),
                 delivery=block.find("div", {"data-testid": "card-delivery-badge"}) is not None,
                 photo=(img or {}).get("src"),
@@ -136,18 +151,82 @@ class HtmlBackend:
                 src = img.get("src")
                 if src and src not in imgs:
                     imgs.append(src)
-        price_el = soup.find("h4", {"data-testid": "ad-price"}) or soup.find(
-            "p", {"data-testid": "ad-price"})
+        # Container first: h4/p[data-testid="ad-price"] search the whole document, so a
+        # page with SSR recommendations could leak ANOTHER ad's price, and a wrong
+        # number is worse than None. The amount itself is a plain <h3> in the container.
+        price_el = (soup.find(attrs={"data-testid": "ad-price-container"})
+                    or soup.find("h4", {"data-testid": "ad-price"})
+                    or soup.find("p", {"data-testid": "ad-price"}))
         return AdFull(
             id=_extract_ad_id(html, soup) or 0,
             title=title.get_text(strip=True) if title else "",
             url="",
-            price=Price(label=price_el.get_text(strip=True) if price_el else None),
+            price=_parse_price(_safe_text(price_el)),
             description=desc.get_text(separator=" ", strip=True) if desc else "",
             photos=imgs,
             photo=imgs[0] if imgs else None,
             params={k: v for k, v in params.items() if k not in ("ID",)},
         )
+
+
+# OLX inlines emotion <style> CSS inside the very same price element, and a naive
+# get_text() concatenates it: a label containing "{" is the fingerprint of that leak.
+_STYLE_TAGS = ("style", "script")
+
+
+def _safe_text(el) -> str | None:
+    """Element text minus <style>/<script> and Comment/Doctype nodes.
+
+    Joined whole, not "first h3/h4/h5/p/span child": on cards the amount is a direct
+    text node of the <p> while a "Договірна" chip sits in a trailing <span>, so
+    child-first would silently drop the number.
+    """
+    if el is None:
+        return None
+    parts = [s.strip() for s in el.find_all(string=True)
+             if s.strip() and not isinstance(s, (Comment, Doctype))
+             and s.find_parent(_STYLE_TAGS) is None]
+    return " ".join(parts) or None
+
+
+# Number candidates in the text, tolerating single-space thousands grouping ("37 800").
+_PRICE_NUM_RE = re.compile(r"\d[\d ]*\d|\d")
+_NEGOTIABLE_WORDS = frozenset({"договірна", "торг", "безкоштовно", "free"})
+
+
+def _parse_price(text: str | None) -> Price:
+    """Parse an OLX price string ("37 800 грн.", "Договірна", "150 $") into a Price.
+
+    No decimal guessing: "1 234,56 грн." -> 1234.0 with the label kept whole — UAH
+    amounts carry no fraction and guessing "," vs "." is worse than truncating.
+    """
+    # OLX separates digits and currency with NBSP variants; normalize whitespace runs.
+    label = re.sub(r"[\s\u00a0\u2009\u202f]+", " ", text or "").strip()
+    if not label:
+        return Price()
+    # Amount = candidate with the most digits (ties leftmost): right on badge labels
+    # ("−5% 3 400 грн." -> 3400), but a trailing longer non-price number in the same
+    # element wins too — known trade-off, guards deliberately absent.
+    candidates = _PRICE_NUM_RE.findall(label)
+    value = None
+    if candidates:
+        best = max(candidates, key=lambda c: len(c.replace(" ", "")))
+        value = float(best.replace(" ", ""))
+    low = label.lower().strip(" .")
+    # Substring, not exact label: cards ship amount + chip in one element
+    # ("12 800 грн. Договірна"), so equality lied negotiable=False on a big share of
+    # them; the equality branch stays for numberless labels (безкоштовно/free).
+    negotiable = ("договірна" in low or "торг" in low
+                  or (value is None and low in _NEGOTIABLE_WORDS))
+    if re.search(r"гривн|uah|грн", low):
+        currency = "UAH"
+    elif "$" in low or "usd" in low:
+        currency = "USD"
+    elif "€" in low or "eur" in low:
+        currency = "EUR"
+    else:
+        currency = None
+    return Price(value=value, currency=currency, label=label, negotiable=negotiable)
 
 
 def _decode_slug_id(url: str) -> int:

@@ -44,6 +44,10 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
 
+    def close(self) -> None:
+        """Release the sqlite connection (called by OlxService.aclose(); idempotent)."""
+        self.db.close()
+
     def upsert_ads(self, ads: list[AdFull]) -> list[AdFull]:
         """Insert or refresh; return only ads seen for the first time."""
         now = _now()

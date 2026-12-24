@@ -45,3 +45,13 @@ async def test_retry_gives_up_on_permanent_error():
     with pytest.raises(ValueError):
         await rt.run(boom)
     assert calls["n"] == 1
+
+
+def test_policy_keeps_the_dead_retry_status_hint_deleted():
+    """RETRY_STATUS_HINT = "429/5xx" was unused AND actively wrong: the retry buffer is
+    driven by service._is_transient, which retries ONLY 429 (a 5xx just advances the route
+    chain, it is never retried by the service). The constant masqueraded as a source of
+    truth, so it was deleted (T-A4 §4) — this guard keeps it gone and re-adds a red test if
+    someone resurrects the misleading string."""
+    import olxscraper.policy as policy_mod
+    assert not hasattr(policy_mod, "RETRY_STATUS_HINT")
